@@ -7,6 +7,18 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
+#[path = "desktop_kde_wayland.rs"]
+mod kde_wayland;
+
+pub fn kde_doctor() -> String {
+    kde_wayland::doctor_report()
+}
+
+pub fn capture_screen(max_width: u32) -> Result<(i32, i32, String, String, String), String> {
+    let s = kde_wayland::capture_screen(max_width)?;
+    Ok((s.orig_w, s.orig_h, s.mime, s.data_b64, s.backend))
+}
+
 pub type Key = u32;
 
 static ARMED: AtomicBool = AtomicBool::new(false);
@@ -488,12 +500,14 @@ fn norm(s: &str) -> String {
 
 fn aliases(l: &str) -> Vec<&str> {
     match l {
-        "notepad" | "text editor" | "editor" => vec!["text editor", "gnome-text-editor", "gedit", "kate", "mousepad", "xed", "pluma"],
-        "calc" | "calculator" => vec!["calculator", "gnome-calculator", "kcalc", "galculator"],
-        "paint" | "mspaint" | "drawing" => vec!["drawing", "pinta", "kolourpaint", "gimp"],
-        "explorer" | "file explorer" | "files" | "file manager" => vec!["files", "nautilus", "dolphin", "thunar", "nemo"],
-        "settings" | "control panel" => vec!["settings", "gnome-control-center", "systemsettings"],
-        "browser" | "web browser" | "edge" | "chrome" | "google chrome" => vec!["firefox", "google chrome", "chromium"],
+        "notepad" | "text editor" | "editor" | "editeur" | "notes" => vec!["kate", "text editor", "gnome-text-editor", "gedit", "mousepad", "xed", "pluma"],
+        "calc" | "calculator" | "calculatrice" => vec!["kcalc", "calculator", "gnome-calculator", "galculator"],
+        "paint" | "mspaint" | "drawing" => vec!["kolourpaint", "gimp", "drawing", "pinta"],
+        "explorer" | "file explorer" | "files" | "file manager" | "fichiers" | "explorateur" => vec!["dolphin", "files", "nautilus", "thunar", "nemo"],
+        "settings" | "control panel" | "parametres" | "reglages" => vec!["systemsettings", "settings", "gnome-control-center"],
+        "browser" | "web browser" | "edge" | "chrome" | "google chrome" | "navigateur" => vec!["brave", "brave-browser", "firefox", "google chrome", "chromium"],
+        "terminal" | "console" => vec!["konsole", "alacritty", "kitty", "xterm"],
+        "musique" | "youtube music" | "yt music" | "ytm" => vec!["youtube-music-desktop-app", "ytmdesktop"],
         _ => vec![l],
     }
 }
@@ -573,6 +587,14 @@ fn target_title() -> String {
 }
 
 pub fn input_ready(kind: &str) -> Result<(), String> {
+    if kde_wayland::active() {
+        if kde_wayland::uinput_available() {
+            return Ok(());
+        }
+        if kind == "pointer" {
+            return Err("KDE Wayland pointer control needs /dev/uinput access (add your user to the uinput group).".into());
+        }
+    }
     if kind == "pointer" {
         return if wayland() { Err("on this Wayland desktop clicks by x and y land in the wrong place. Click controls by id from the list instead.".into()) } else { Ok(()) };
     }
@@ -669,9 +691,20 @@ pub fn observe() -> Result<View, String> {
                 }
             }
         }
-        let windows: Vec<String> = frames.iter().enumerate().filter(|(i, f)| Some(*i) != pick && !f.name.is_empty()).map(|(_, f)| f.name.clone()).take(12).collect();
-        let (sw, sh) = x11().map(|x| x.size()).unwrap_or((window[2].max(1920), window[3].max(1080)));
-        let mut note = if x11().is_none() || wayland() {
+        let mut windows: Vec<String> = frames.iter().enumerate().filter(|(i, f)| Some(*i) != pick && !f.name.is_empty()).map(|(_, f)| f.name.clone()).take(12).collect();
+        if kde_wayland::active() {
+            if let Ok(kw) = kde_wayland::kwin_list_windows("") {
+                for w in kw {
+                    if !w.title.is_empty() && w.title != "LocalMaxxer" && w.title != title && !windows.contains(&w.title) && windows.len() < 12 {
+                        windows.push(w.title);
+                    }
+                }
+            }
+        }
+        let (sw, sh) = if kde_wayland::active() { kde_wayland::screen_size() } else { x11().map(|x| x.size()).unwrap_or((window[2].max(1920), window[3].max(1080))) };
+        let mut note = if kde_wayland::active() && kde_wayland::uinput_available() {
+            format!("KDE Plasma 6 Wayland (uinput {}, keymap {}): id actions and absolute x,y clicks/drags/scroll both work. Press Esc twice quickly to stop.", if wayland() { "active" } else { "ready" }, kde_wayland::keymap())
+        } else if x11().is_none() || wayland() {
             "This is a Wayland desktop: click controls by id and type into fields by id. Clicks by x and y do not work here.".to_string()
         } else {
             String::new()
@@ -690,6 +723,18 @@ pub fn observe() -> Result<View, String> {
 }
 
 pub fn windows() -> Vec<(isize, String)> {
+    if kde_wayland::active() {
+        if let Ok(kw) = kde_wayland::kwin_list_windows("") {
+            return kw
+                .into_iter()
+                .map(|w| {
+                    let mut h = std::collections::hash_map::DefaultHasher::new();
+                    std::hash::Hash::hash(w.id.as_str(), &mut h);
+                    (std::hash::Hasher::finish(&h) as isize, w.title)
+                })
+                .collect();
+        }
+    }
     with_bus(|b| {
         Ok(list_frames(b)
             .into_iter()
@@ -965,6 +1010,10 @@ impl X {
 }
 
 pub fn move_to(x: i32, y: i32) {
+    if kde_wayland::active() {
+        kde_wayland::move_to(x, y);
+        return;
+    }
     if wayland() {
         return;
     }
@@ -988,6 +1037,10 @@ fn button(b: u32, down: bool) {
 }
 
 pub fn click(x: i32, y: i32, which: &str, count: u32) {
+    if kde_wayland::active() {
+        kde_wayland::click(x, y, which, count);
+        return;
+    }
     if wayland() {
         return;
     }
@@ -1006,6 +1059,10 @@ pub fn click(x: i32, y: i32, which: &str, count: u32) {
 }
 
 pub fn drag(a: (i32, i32), b: (i32, i32)) {
+    if kde_wayland::active() {
+        kde_wayland::drag(a, b);
+        return;
+    }
     if wayland() {
         return;
     }
@@ -1023,6 +1080,10 @@ pub fn drag(a: (i32, i32), b: (i32, i32)) {
 }
 
 pub fn wheel(x: i32, y: i32, amount: i32) {
+    if kde_wayland::active() {
+        kde_wayland::wheel(x, y, amount);
+        return;
+    }
     if wayland() {
         let k = if amount > 0 { 0xff56 } else { 0xff55 };
         for _ in 0..(amount.unsigned_abs() / 3).clamp(1, 10) {
@@ -1046,6 +1107,10 @@ pub fn type_text(s: &str) {
         if insert(&it, s) {
             return;
         }
+    }
+    if kde_wayland::active() && kde_wayland::uinput_available() {
+        let _ = kde_wayland::type_text(s, super::in_terminal_pub());
+        return;
     }
     if !front_is_target() {
         return;
@@ -1123,6 +1188,10 @@ pub fn vk_of(name: &str) -> Option<Key> {
 }
 
 pub fn chord(keys: &[Key]) {
+    if kde_wayland::active() && kde_wayland::uinput_available() {
+        let _ = kde_wayland::chord(keys);
+        return;
+    }
     let Some(xl) = x11() else { return };
     if !front_is_target() {
         if keys == [0xff0d] {
@@ -1286,6 +1355,11 @@ pub fn sandboxed(what: &str, site: bool) -> bool {
 }
 
 pub fn focus(title: &str) -> Result<String, String> {
+    if kde_wayland::active() {
+        if let Ok(label) = kde_wayland::kwin_focus(title) {
+            return Ok(label);
+        }
+    }
     let (acc, label) = with_bus(|b| {
         let frames = list_frames(b);
         let i = best_match(&frames, title).ok_or_else(|| format!("no open window matches \"{title}\""))?;
@@ -1297,6 +1371,11 @@ pub fn focus(title: &str) -> Result<String, String> {
 }
 
 pub fn close(title: &str) -> Result<(String, bool), String> {
+    if kde_wayland::active() {
+        if let Ok(res) = kde_wayland::kwin_close(title) {
+            return Ok(res);
+        }
+    }
     let (acc, label, active) = with_bus(|b| {
         let frames = list_frames(b);
         let i = if title.trim().is_empty() { current(&frames) } else { best_match(&frames, title) };
@@ -1339,6 +1418,11 @@ pub fn close(title: &str) -> Result<(String, bool), String> {
 }
 
 pub fn start_hook() {
+    if kde_wayland::active() {
+        if kde_wayland::start_evdev_hook() {
+            return;
+        }
+    }
     std::thread::spawn(|| loop {
         std::thread::sleep(Duration::from_millis(40));
         if !ARMED.load(Ordering::Relaxed) || INJECTING.load(Ordering::Relaxed) {

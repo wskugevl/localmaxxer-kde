@@ -627,6 +627,106 @@ fn handle(msg: Json, state: &Shared) {
             ipc::send(&Json::obj().set("type", "task_output").set("id", id.as_deref()).set("task", task).set("text", tools::task_output(task)));
         }
 
+        // Zero-VRAM desktop & tool driver IPC (used by external OpenAI-compatible backend)
+        "pc_arm" => {
+            let on = msg.bool_of("on").unwrap_or(false);
+            if on {
+                let s = desktop::arm();
+                ipc::send(&Json::obj().set("type", "pc_arm_result").set("id", id.as_deref()).set("ok", true).set("session", s as f64));
+                std::thread::spawn(move || {
+                    while desktop::current(s) {
+                        if desktop::STOP.load(Ordering::SeqCst) {
+                            ipc::send(&Json::obj().set("type", "pc_stopped").set("session", s as f64));
+                            desktop::disarm(s);
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(40));
+                    }
+                });
+            } else {
+                let s = desktop::SESSION.load(Ordering::SeqCst);
+                desktop::disarm(s);
+                desktop::SESSION.fetch_add(1, Ordering::SeqCst);
+                ipc::send(&Json::obj().set("type", "pc_arm_result").set("id", id.as_deref()).set("ok", true));
+            }
+        }
+
+        "pc_look" => {
+            let since = msg.bool_of("since").unwrap_or(false);
+            std::thread::spawn(move || {
+                let res = if since {
+                    desktop::since().map(|o| o.unwrap_or_default())
+                } else {
+                    desktop::look()
+                };
+                match res {
+                    Ok(text) => ipc::send(&Json::obj().set("type", "pc_look_result").set("id", id.as_deref()).set("ok", true).set("text", text)),
+                    Err(e) => ipc::send(&Json::obj().set("type", "pc_look_result").set("id", id.as_deref()).set("ok", false).set("text", e)),
+                }
+            });
+        }
+
+        "pc_screenshot" => {
+            let max_w = msg.num_of("max_width").unwrap_or(1280.0).clamp(320.0, 3840.0) as u32;
+            std::thread::spawn(move || match desktop::capture_screen(max_w) {
+                Ok((w, h, mime, b64, backend)) => {
+                    let data_url = format!("data:{mime};base64,{b64}");
+                    ipc::send(
+                        &Json::obj()
+                            .set("type", "pc_screenshot_result")
+                            .set("id", id.as_deref())
+                            .set("ok", true)
+                            .set("width", w)
+                            .set("height", h)
+                            .set("mime", mime)
+                            .set("backend", backend)
+                            .set("data_url", data_url),
+                    );
+                }
+                Err(e) => ipc::send(&Json::obj().set("type", "pc_screenshot_result").set("id", id.as_deref()).set("ok", false).set("error", e)),
+            });
+        }
+
+        "pc_exec" | "tool_run" => {
+            let name = msg.str_of("name").unwrap_or("computer").to_string();
+            let mut call_args = Vec::new();
+            if let Some(Json::Obj(kv)) = msg.get("args") {
+                for (k, v) in kv {
+                    let s = match v {
+                        Json::Str(s) => s.clone(),
+                        other => other.to_string(),
+                    };
+                    call_args.push((k.clone(), s));
+                }
+            }
+            let ws = msg.str_of("workspace").map(std::path::PathBuf::from).filter(|p| p.is_dir()).unwrap_or_else(default_workspace);
+            let bypass = msg.bool_of("bypass").unwrap_or(true);
+            let is_pc = typ == "pc_exec";
+            std::thread::spawn(move || {
+                let call = tokenizer::ToolCall { name, args: call_args };
+                let out = if is_pc {
+                    desktop::tool(&call)
+                } else {
+                    let mut cfg = tools::AgentCfg::new(ws);
+                    cfg.bypass = bypass;
+                    tools::run_local(&call, &cfg)
+                };
+                let rtype = if is_pc { "pc_exec_result" } else { "tool_run_result" };
+                ipc::send(
+                    &Json::obj()
+                        .set("type", rtype)
+                        .set("id", id.as_deref())
+                        .set("ok", out.ok)
+                        .set("title", out.title)
+                        .set("detail", out.detail)
+                        .set("model", out.model)
+                        .set("path", out.path)
+                        .set("added", out.added)
+                        .set("removed", out.removed),
+                );
+            });
+        }
+
         "cancel" => {
             if let Some(flag) = id.as_deref().and_then(|i| lock(state).gens.get(i).cloned()) {
                 flag.store(true, Ordering::Relaxed);
@@ -1544,6 +1644,7 @@ fn main() {
             }
         }
 
+        Some("kde-check") => println!("{}", desktop::kde_doctor()),
         Some("--version") => println!("lmx-engine {VERSION} (protocol {PROTOCOL})"),
         Some(other) => {
             eprintln!("unknown command '{other}'. Use: serve | probe | bench | simulate | --version");

@@ -1341,6 +1341,28 @@ pub fn text_target() -> Option<Item> {
     edits.iter().find(|i| i.focused).or(if edits.len() == 1 { edits.first() } else { None }).map(|i| (*i).clone())
 }
 
+#[cfg(target_os = "linux")]
+pub fn in_terminal_pub() -> bool {
+    in_terminal()
+}
+
+pub fn kde_doctor() -> String {
+    #[cfg(target_os = "linux")]
+    return imp::kde_doctor();
+    #[cfg(not(target_os = "linux"))]
+    "KDE Wayland diagnostics are only available on Linux.".to_string()
+}
+
+pub fn capture_screen(max_width: u32) -> Result<(i32, i32, String, String, String), String> {
+    #[cfg(target_os = "linux")]
+    return imp::capture_screen(max_width);
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = max_width;
+        Err("Screen capture is only implemented for Linux KDE Wayland.".into())
+    }
+}
+
 fn focused() -> Option<Item> {
     LAST.lock().unwrap_or_else(|e| e.into_inner()).items.iter().find(|(_, i)| i.focused).map(|(_, i)| i.clone())
 }
@@ -1755,7 +1777,12 @@ pub fn act(c: &ToolCall) -> Result<String, String> {
             }
             format!("Waited {ms} ms.")
         }
-        other => return Err(format!("unknown action \"{other}\". Use look, click, double_click, right_click, type, key, scroll, drag, move, open, focus, close or wait")),
+        "screenshot" => {
+            let max_w = num(c, "width").unwrap_or(1280).clamp(320, 3840) as u32;
+            let (w, h, mime, _b64, backend) = capture_screen(max_w)?;
+            return Ok(format!("Captured screenshot ({w}x{h}, {mime}, via {backend})."));
+        }
+        other => return Err(format!("unknown action \"{other}\". Use look, click, double_click, right_click, type, key, scroll, drag, move, open, focus, close, screenshot or wait")),
     };
     let entered = yes(c, "enter") || (action.starts_with("key") || action == "hotkey") && arg(c, "keys").or(arg(c, "text")).unwrap_or("").to_lowercase().contains("enter");
     if entered && !brief {
