@@ -1,0 +1,48 @@
+name: KDE Fork CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  GLSLANG: "16.6.0"
+
+jobs:
+  app-and-scripts:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+      - name: Install dependencies
+        run: npm --prefix app ci --ignore-scripts
+      - name: Typecheck and build
+        run: npm --prefix app run typecheck && npm --prefix app run build
+      - name: Run KDE suite tests
+        run: node --test scripts/test-kde-suite.mjs
+      - name: Check Python helpers and shell scripts
+        run: |
+          python3 -m py_compile scripts/wakeword-helper.py scripts/kde-screencast-helper.py
+          bash -n scripts/dev-kde.sh scripts/doctor-kde.sh scripts/package-linux.sh install.sh
+
+  rust-engine:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install glslang
+        run: |
+          curl -fsSL -o /tmp/glslang.tgz "https://github.com/KhronosGroup/glslang/releases/download/$GLSLANG/glslang-$GLSLANG-linux-x86_64-release.tar.gz"
+          echo "2c34071f56ecf39d16233294d3739cf43f981fd39080f2fd9dccb782101191ce  /tmp/glslang.tgz" | sha256sum -c -
+          mkdir -p /tmp/glslang && tar -xzf /tmp/glslang.tgz -C /tmp/glslang
+          echo "LMX_GLSLANG=/tmp/glslang/bin/glslang" >> "$GITHUB_ENV"
+      - name: Run engine tests
+        run: cargo test --manifest-path engine/Cargo.toml

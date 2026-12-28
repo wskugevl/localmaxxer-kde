@@ -1,3 +1,6 @@
+> [!NOTE]
+> **KDE Plasma 6 Wayland fork ([`wskugevl/localmaxxer-kde`](https://github.com/wskugevl/localmaxxer-kde))**: adds native Wayland input (`/dev/uinput`, auto-detected AZERTY/QWERTY, `Esc×2` kill-switch), KWin window control, PipeWire/`spectacle` capture, optional `openWakeWord`, and OpenAI-compatible external APIs (self-hosted & Google Gemini with optional Free Tier rate-limit pacing). See **[README-KDE.md](README-KDE.md)** for setup and differences from [upstream `LocalMaxxer/LocalMaxxer`](https://github.com/LocalMaxxer/LocalMaxxer).
+
 <p align="center">
   <img src="assets/hero.webp" width="100%" alt="LocalMaxxer starting up, then Qwen 4 writing a lock-free queue in Rust at 100 tokens per second">
 </p>
