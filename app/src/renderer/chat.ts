@@ -1,10 +1,10 @@
-import { AgentSettings, Bench, HwReport, ModelRec, Plan, newId, on, request, send } from './api.js';
+import { AgentSettings, Bench, ExternalBackendCfg, ExternalBackendPatch, ExternalProvider, GoogleQuotaUsage, HwReport, ModelRec, Plan, WakeWordStatus, newId, on, request, send } from './api.js';
 import { tiers as sharedTiers, myTier, withBits, wontFit } from './tiers.js';
 import { FileRef, drop as dropFiles, fileChip, forModel, fromDataUrl, ingest, missing as filesMissing, prefetch } from './files.js';
 import { EngineMsg, Step, ToolHandlers, agentHistory, type TurnNote, fileOf, patchToolGroup, patchToolRow, summary as stepSummary, toolGroup, toolRow } from './agent.js';
 import { clear, fmt, h, icon, logo, pcMark, fitRow, PC, KEY } from './dom.js';
 import { emptyCard, pixelText } from './empty.js';
-import { running, chooseFolder, downloadPanel, modelsFolder, variantsOf, watch, hasQwen4 } from './downloads.js';
+import { running, chooseFolder, downloadPanel, modelsFolder, variantsOf, watch, hasQwen4, setExternalQwen } from './downloads.js';
 import { VIDEO_VOICES, voiceControl, voiceReady, voiceSettings } from './voices.js';
 import { copyButton, renderMarkdown, linkify } from './markdown.js';
 import { endStream, streamMarkdown } from './stream.js';
@@ -251,9 +251,113 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
   void window.lmx.imagesDir().then((d) => (imagesRoot = d));
   let videoDraft: { id: string; folder: string } | null = null;
   let pcOn = false;
-  const qwenPicked = (): boolean => hasQwen4() && /^qwen4/i.test(pickedModel()?.id ?? '');
+  const qwenPicked = (): boolean => !!extCfg?.enabled || (hasQwen4() && /^qwen4/i.test(pickedModel()?.id ?? ''));
   const isPcChat = (): boolean => qwenPicked() && !isVideoChat() && !!(current ? current.pc ?? pcOn : pcOn);
   const pcModel = () => ctx.plan.models.find((m) => /^qwen4/i.test(m.id)) ?? null;
+  let extCfg: ExternalBackendCfg | null = null;
+  let extProbeNote = '';
+  let wwStatus: WakeWordStatus | null = null;
+  const EXT_PRESETS: Record<ExternalProvider, { baseUrl: string; model: string; context: number; placeholderUrl: string; placeholderModel: string }> = {
+    'self-hosted': { baseUrl: 'http://127.0.0.1:8080/v1', model: 'qwen4', context: 65536, placeholderUrl: 'http://127.0.0.1:8080/v1', placeholderModel: 'qwen4' },
+    google: { baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai', model: 'gemini-3.5-flash-lite', context: 1048576, placeholderUrl: 'https://generativelanguage.googleapis.com/v1beta/openai', placeholderModel: 'gemini-3.5-flash-lite' },
+    custom: { baseUrl: '', model: '', context: 65536, placeholderUrl: 'https://api.example.com/v1', placeholderModel: 'model-id' },
+  };
+  const fmtQuotaNum = (n: number): string => (n >= 1000 ? `${Math.round(n / 100) / 10}K`.replace('.0K', 'K') : String(n));
+  const quotaFor = (modelId: string): GoogleQuotaUsage | undefined => extCfg?.quotas?.find((q) => q.id === modelId);
+  const quotaBadge = (q: GoogleQuotaUsage): string =>
+    !q.freeTier
+      ? '0/0 (not on Free Tier)'
+      : `${q.rpdUsed}/${fmtQuotaNum(q.rpdLimit)} RPD · ${q.rpmLimit} RPM · ${fmtQuotaNum(q.tpmLimit)} TPM`;
+  const makeQuotaPill = (label: string, used: number, limit: number): HTMLElement => {
+    const ratio = limit > 0 ? used / limit : 1;
+    const cls = limit <= 0 || ratio >= 1 ? 'bad' : ratio >= 0.8 ? 'warn' : '';
+    return h('span', { class: `quota-pill ${cls}` }, `${label} ${fmtQuotaNum(used)}/${fmtQuotaNum(limit)}`);
+  };
+  const buildQuotaStrip = (modelId: string): HTMLElement => {
+    const host = h('div', { class: 'quota-strip quota-strip-host' });
+    const q = quotaFor(modelId);
+    if (!q) {
+      host.append(h('span', { class: 'set-muted' }, 'No quota data'));
+      return host;
+    }
+    if (!q.freeTier) {
+      host.append(h('span', { class: 'quota-pill bad' }, 'Not available on Free Tier (0/0)'));
+      return host;
+    }
+    host.append(
+      makeQuotaPill('RPM', q.rpmUsed, q.rpmLimit),
+      makeQuotaPill('TPM', q.tpmUsed, q.tpmLimit),
+      makeQuotaPill('RPD', q.rpdUsed, q.rpdLimit),
+    );
+    return host;
+  };
+  const saveExternal = async (patch: Partial<ExternalBackendPatch>) => {
+    extCfg = await window.lmx.externalBackend(patch);
+    setExternalQwen(!!extCfg?.enabled);
+    window.dispatchEvent(new CustomEvent('lmx:picked', { detail: !!extCfg?.enabled || /^qwen4/i.test(pickedModel()?.id ?? '') }));
+    renderControls();
+    if (!tbMenu.classList.contains('hidden')) renderTbMenu();
+    if (view === 'models') renderModels();
+  };
+  const setExternalEnabled = async (enabled: boolean) => {
+    await saveExternal({ enabled });
+  };
+  const refreshExternalModels = async () => {
+    const r = await window.lmx.externalBackendProbe();
+    if (r?.ok) {
+      extCfg = await window.lmx.externalBackend();
+      extProbeNote = r.models.length <= 4 ? `OK (${r.models.join(', ') || 'online'})` : `OK (${r.models.length} models)`;
+      toast(`Found ${r.models.length} model${r.models.length === 1 ? '' : 's'} on ${extCfg?.providerLabel ?? 'API'}.`);
+      renderControls();
+      if (!tbMenu.classList.contains('hidden')) renderTbMenu();
+      if (view === 'models') renderModels();
+    } else {
+      toast(`Could not fetch API models: ${r?.error ?? 'offline'}`);
+    }
+  };
+  const externalModelItems = (close: () => void): HTMLElement[] => {
+    if (!extCfg) return [];
+    const ids = Array.from(new Set([extCfg.model, ...(extCfg.models ?? [])].filter(Boolean)));
+    const isGoogle = extCfg.provider === 'google';
+    const items: HTMLElement[] = [
+      h('div', { class: 'ctl-sep-label' }, `External API · ${extCfg.providerLabel}`),
+      ...ids.map((id) => {
+        const q = isGoogle ? quotaFor(id) : undefined;
+        const blocked = !!q && !q.freeTier && extCfg!.enforceGoogleLimits;
+        const activeModel = extCfg!.enabled && extCfg!.model === id;
+        const sub = q ? quotaBadge(q) : activeModel ? 'Active' : 'Use';
+        return h('button', {
+          class: `ctl-item ${activeModel ? 'on' : ''} ${blocked ? 'muted' : ''}`,
+          type: 'button',
+          disabled: !!active || !!imageRun || blocked,
+          onclick: () => {
+            close();
+            if (!activeModel) void saveExternal({ enabled: true, model: id });
+          },
+        }, h('span', { class: 'ctl-item-name' }, id), h('span', { class: 'ctl-item-sub' }, sub));
+      }),
+      h('button', {
+        class: 'ctl-item',
+        type: 'button',
+        onclick: () => {
+          close();
+          void refreshExternalModels();
+        },
+      }, icon('refresh', 13), h('span', { class: 'ctl-item-name' }, 'Refresh API models')),
+    ];
+    return items;
+  };
+  void window.lmx.externalBackend().then((c) => {
+    extCfg = c;
+    setExternalQwen(!!c?.enabled);
+    if (c?.enabled) {
+      window.dispatchEvent(new CustomEvent('lmx:picked', { detail: true }));
+      send({ type: 'hello' });
+    }
+  });
+  void window.lmx.wakeWordStatus().then((st) => {
+    wwStatus = st;
+  });
   const PC_MIN_CTX = 32768;
   let videosRoot: string | null = null;
   void window.lmx.videosDir().then((d) => (videosRoot = d));
@@ -283,7 +387,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
   const videoModel = (): ModelRec | null => (canVideo(pickedModel()) ? pickedModel() : ctx.plan.models.find((m) => canVideo(m) && downloaded.has(m.id)) ?? ctx.plan.models.find(canVideo) ?? null);
   const model = () => (isVideoChat() ? videoModel() ?? pickedModel() : pickedModel());
   const short = (m: ModelRec | null) => m?.short ?? m?.name ?? 'the model';
-  const haveModel = () => !!model() && downloaded.has(model()!.id);
+  const haveModel = () => !!extCfg?.enabled || (!!model() && downloaded.has(model()!.id));
   const ctxSteps = () => CTX_STEPS.filter((s) => s <= (model()?.context_max_model ?? 32768));
   const ctxMax = () => model()?.context_max ?? 32768;
   const VIDEO_MIN_CTX = 32768;
@@ -383,19 +487,22 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     return ready.flatMap((m) => {
       const vs = variantsOf(m.id).filter((v) => v.status === 'done');
       return (vs.length ? vs : [null]).map((v) => {
-        const sel = m.id === model()?.id && (!v || variantOf(m.id) === v.variant);
-        const isLoaded = loadedId === m.id && (!v || loadedVariant === v.variant);
+        const sel = !extCfg?.enabled && m.id === model()?.id && (!v || variantOf(m.id) === v.variant);
+        const isLoaded = !extCfg?.enabled && loadedId === m.id && (!v || loadedVariant === v.variant);
         return h('button', {
           class: `ctl-item ${(loadNow ? isLoaded : sel) ? 'on' : ''}`,
           type: 'button',
           disabled: loadNow && (loading || !!active),
           onclick: () => {
             close();
-            if (v) store.save(`variant.${m.id}`, v.variant);
-            const reload = !!v && loadedId === m.id && loadedVariant !== v.variant && !active;
-            selectModel(m.id);
-            if (reload) loadModel(m.id);
-            else if (loadNow && loadedId !== m.id && !loading && !active) loadModel(m.id);
+            void (async () => {
+              if (extCfg?.enabled) await setExternalEnabled(false);
+              if (v) store.save(`variant.${m.id}`, v.variant);
+              const reload = !!v && loadedId === m.id && loadedVariant !== v.variant && !active;
+              selectModel(m.id);
+              if (reload) loadModel(m.id);
+              else if (loadNow && loadedId !== m.id && !loading && !active) loadModel(m.id);
+            })();
           },
         }, h('span', { class: 'ctl-item-name' }, m.name), h('span', { class: 'ctl-item-sub' }, [v?.label, isLoaded ? 'Loaded' : null, m.turbo && turboOf(m.id) ? 'Turbo' : null].filter(Boolean).join(' · ')));
       });
@@ -416,15 +523,18 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     if (e.key === 'Escape') closeTbMenu();
   };
   function renderTbMenu() {
-    const lm = loadedId ? ctx.plan.models.find((x) => x.id === loadedId) ?? null : null;
+    const lm = !extCfg?.enabled && loadedId ? ctx.plan.models.find((x) => x.id === loadedId) ?? null : null;
     const iv = chosenImage();
-    const head = imageRun
-      ? h('div', { class: 'ctl-empty' }, 'Making an image · stop it in the Image tab to switch models')
-      : lm
-        ? h('button', { class: 'ctl-item power', type: 'button', disabled: loading || !!active, title: active ? 'Stop the reply first' : 'Unload and free the memory', onclick: () => { closeTbMenu(); unloadModel(); } }, icon('power', 14), `Offload ${withBits(short(lm), loadedVariant)}`)
-        : imageMode
-          ? h('button', { class: 'ctl-item power', type: 'button', onclick: () => { closeTbMenu(); send({ type: 'unload' }); } }, icon('power', 14), 'Offload Qwen-Image-2.1')
-          : h('div', { class: 'ctl-empty' }, loading ? 'Loading…' : 'Pick a model to load it now');
+    const head = extCfg?.enabled
+      ? h('button', { class: 'ctl-item power', type: 'button', disabled: !!active, onclick: () => { closeTbMenu(); void setExternalEnabled(false); } }, icon('power', 14), 'Switch back to local models')
+      : imageRun
+        ? h('div', { class: 'ctl-empty' }, 'Making an image · stop it in the Image tab to switch models')
+        : lm
+          ? h('button', { class: 'ctl-item power', type: 'button', disabled: loading || !!active, title: active ? 'Stop the reply first' : 'Unload and free the memory', onclick: () => { closeTbMenu(); unloadModel(); } }, icon('power', 14), `Offload ${withBits(short(lm), loadedVariant)}`)
+          : imageMode
+            ? h('button', { class: 'ctl-item power', type: 'button', onclick: () => { closeTbMenu(); send({ type: 'unload' }); } }, icon('power', 14), 'Offload Qwen-Image-2.1')
+            : h('div', { class: 'ctl-empty' }, loading ? 'Loading…' : 'Pick a model to load it now');
+    const extItems = externalModelItems(closeTbMenu);
     const imageItem = imageDone(iv)
       ? [h('div', { class: 'ctl-sep-label' }, 'Image generation'),
          h('button', { class: `ctl-item ${imageMode ? 'on' : ''}`, type: 'button', disabled: !!imageRun || !!active || loading, title: 'Only one model runs at a time: this offloads the chat model', onclick: () => { closeTbMenu(); send({ type: 'image_load' }); loadedId = null; setSideMode('image'); } },
@@ -434,8 +544,9 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     tbMenu.replaceChildren(
       head,
       ...(imageRun ? [] : modelList(closeTbMenu, true)),
+      ...extItems,
       ...imageItem,
-      h('button', { class: 'ctl-item manage', type: 'button', onclick: () => { closeTbMenu(); openSettingsAt('models'); } }, icon('layers', 14), 'Manage models'),
+      h('button', { class: 'ctl-item manage', type: 'button', onclick: () => { closeTbMenu(); openSettingsAt(extCfg?.enabled ? 'model' : 'models'); } }, icon('layers', 14), extCfg?.enabled ? 'External API settings…' : 'Manage models'),
     );
   }
   function openTbMenu(anchor: HTMLElement) {
@@ -464,13 +575,17 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
 
   function openPicker() {
     const cur = model();
-    const curOn = !!cur && loadedId === cur.id;
+    const curOn = !extCfg?.enabled && !!cur && loadedId === cur.id;
+    const extSection = externalModelItems(closePicker);
     pickerMenu.replaceChildren(
-      cur && haveModel()
-        ? h('button', { class: 'ctl-item power', type: 'button', disabled: loading || !!active, onclick: () => { closePicker(); if (curOn) unloadModel(); else loadModel(cur.id); } }, icon('power', 14), curOn ? `Unload ${short(cur)}` : `Load ${short(cur)} now`)
-        : h('span', null),
+      extCfg?.enabled
+        ? h('button', { class: 'ctl-item power', type: 'button', disabled: !!active, onclick: () => { closePicker(); void setExternalEnabled(false); } }, icon('power', 14), 'Switch back to local models')
+        : cur && haveModel()
+          ? h('button', { class: 'ctl-item power', type: 'button', disabled: loading || !!active, onclick: () => { closePicker(); if (curOn) unloadModel(); else loadModel(cur.id); } }, icon('power', 14), curOn ? `Unload ${short(cur)}` : `Load ${short(cur)} now`)
+          : h('span', null),
       ...modelList(closePicker, false),
-      h('button', { class: 'ctl-item manage', type: 'button', onclick: () => { closePicker(); openSettingsAt('models'); } }, icon('layers', 14), 'Manage models'),
+      ...extSection,
+      h('button', { class: 'ctl-item manage', type: 'button', onclick: () => { closePicker(); openSettingsAt(extCfg?.enabled ? 'model' : 'models'); } }, icon('layers', 14), extCfg?.enabled ? 'External API settings…' : 'Manage models'),
     );
     pickerMenu.classList.add('up');
     pickerMenu.classList.remove('hidden');
@@ -496,10 +611,11 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     const m = model();
     window.dispatchEvent(new CustomEvent('lmx:picked', { detail: qwenPicked() }));
     const have = haveModel();
-    const on = !!m && loadedId === m.id;
-    const state = loading ? 'loading' : on ? 'on' : 'off';
-    const modelChip = h('button', { class: `chip ctl-model ${on ? 'live' : ''}`, type: 'button', title: !have ? 'Not downloaded yet' : loading ? 'Loading…' : on ? 'Loaded · click to switch or unload' : 'Not loaded · loads on first message', onclick: () => (pickerMenu.classList.contains('hidden') ? openPicker() : closePicker()) },
-      h('span', { class: `chip-dot ${state}` }), h('span', { class: 'chip-text' }, m ? withBits(short(m), on ? loadedVariant ?? variantOf(m.id) : variantOf(m.id)) : short(m)), icon('chevron', 13));
+    const on = !!extCfg?.enabled || (!!m && loadedId === m.id);
+    const state = extCfg?.enabled ? 'on' : loading ? 'loading' : on ? 'on' : 'off';
+    const chipLabel = extCfg?.enabled ? `${extCfg.providerLabel} · ${extCfg.model}` : m ? withBits(short(m), on ? loadedVariant ?? variantOf(m.id) : variantOf(m.id)) : short(m);
+    const modelChip = h('button', { class: `chip ctl-model ${on ? 'live' : ''}`, type: 'button', title: extCfg?.enabled ? 'External API active · click to switch' : !have ? 'Not downloaded yet' : loading ? 'Loading…' : on ? 'Loaded · click to switch or unload' : 'Not loaded · loads on first message', onclick: () => (pickerMenu.classList.contains('hidden') ? openPicker() : closePicker()) },
+      h('span', { class: `chip-dot ${state}` }), h('span', { class: 'chip-text' }, chipLabel), icon('chevron', 13));
     const tooSmall = (s: number) => isVideoChat() && s < VIDEO_MIN_CTX;
     const ctxSel = select(
       ctxSteps().map((s) => ({ value: String(s), label: `${ctxLabel(s)} context`, disabled: s > ctxMax() || tooSmall(s), sub: s > ctxMax() ? `Does not fit in this ${PC}’s memory` : tooSmall(s) ? 'Too small for videos: the video guide and script need about 20K' : undefined })),
@@ -654,7 +770,9 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     else skillMenu.close();
     renderMeter();
     renderAttach();
-    input.placeholder = isPcChat() ? (current?.messages.length ? 'Tell Qwen 4 what to do next' : 'Tell Qwen 4 what to do, like “open Notepad and write a shopping list”') : isVideoChat() ? (current?.messages.length ? 'Ask for changes to the video' : 'Describe your video') : `Message ${short(m).replace(/^(DeepSeek)\b.*/, '$1')}`;
+    input.placeholder = extCfg?.enabled
+      ? (isPcChat() ? (current?.messages.length ? `Tell ${extCfg.model} what to do next` : `Tell ${extCfg.model} what to do on your PC`) : `Message ${extCfg.model}`)
+      : isPcChat() ? (current?.messages.length ? 'Tell Qwen 4 what to do next' : 'Tell Qwen 4 what to do, like “open Notepad and write a shopping list”') : isVideoChat() ? (current?.messages.length ? 'Ask for changes to the video' : 'Describe your video') : `Message ${short(m).replace(/^(DeepSeek)\b.*/, '$1')}`;
   }
 
   const canSkill = () => !isVideoChat() && !isPcChat() && !current?.jobId;
@@ -1852,6 +1970,134 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
               sendIdle();
             }, { cls: 'sel-plain' })),
         ),
+        (() => {
+          const curProvider: ExternalProvider = extCfg?.provider ?? 'self-hosted';
+          const preset = EXT_PRESETS[curProvider];
+          const urlIn = h('input', { type: 'text', class: 'set-input set-input-url', value: extCfg?.baseUrl ?? preset.baseUrl, placeholder: preset.placeholderUrl }) as HTMLInputElement;
+          const modelIn = h('input', { type: 'text', class: 'set-input set-input-model', value: extCfg?.model ?? preset.model, placeholder: preset.placeholderModel }) as HTMLInputElement;
+          const keyPlaceholder = extCfg?.hasApiKey
+            ? `Saved (${extCfg.apiKeyMask})`
+            : extCfg?.hasEnvKey && extCfg.envKeyName
+              ? `Using $${extCfg.envKeyName}`
+              : curProvider === 'google'
+                ? 'Paste Google AI Studio API key'
+                : 'Optional Bearer token';
+          const keySub = extCfg?.hasApiKey
+            ? `Using saved key (${extCfg.apiKeyMask}) stored locally in settings.json (0600).`
+            : extCfg?.hasEnvKey && extCfg.envKeyName
+              ? `Using $${extCfg.envKeyName} detected from environment.`
+              : curProvider === 'google'
+                ? 'Required for Google Gemini (or export GEMINI_API_KEY).'
+                : 'Optional for local self-hosted servers.';
+          const keyIn = h('input', { type: 'password', class: 'set-input set-input-key', autocomplete: 'off', spellcheck: 'false', placeholder: keyPlaceholder }) as HTMLInputElement;
+          const probeMsg = h('span', { class: 'set-muted' }, extProbeNote);
+          const availableModels = extCfg?.models ?? [];
+          urlIn.addEventListener('change', () => {
+            extProbeNote = '';
+            void saveExternal({ baseUrl: urlIn.value });
+          });
+          modelIn.addEventListener('change', () => void saveExternal({ model: modelIn.value }));
+          const commitKey = () => {
+            const v = keyIn.value.trim();
+            if (!v) return;
+            keyIn.value = '';
+            void saveExternal({ apiKey: v });
+          };
+          keyIn.addEventListener('change', commitKey);
+          const modelControls: HTMLElement[] = [modelIn];
+          if (availableModels.length > 0) {
+            const pickVal = availableModels.includes(modelIn.value) ? modelIn.value : availableModels[0];
+            modelControls.push(select(
+              availableModels.map((id) => {
+                const q = curProvider === 'google' ? quotaFor(id) : undefined;
+                return {
+                  value: id,
+                  label: id,
+                  ...(q ? { sub: quotaBadge(q) } : {}),
+                };
+              }),
+              pickVal,
+              (v) => {
+                modelIn.value = v;
+                void saveExternal({ model: v });
+              },
+              { cls: 'sel-plain', width: 280 },
+            ));
+          }
+          const keyControls = h('div', { class: 'set-inline-wrap' },
+            keyIn,
+            h('button', { class: 'btn btn-sm btn-ghost', type: 'button', onclick: commitKey }, 'Save'),
+            ...(extCfg?.hasApiKey ? [h('button', { class: 'btn btn-sm btn-ghost', type: 'button', onclick: () => void saveExternal({ apiKey: '' }) }, 'Clear')] : []),
+          );
+          const probeSub = extProbeNote || 'Queries GET /models without loading weights.';
+          const curQuota = curProvider === 'google' ? quotaFor(extCfg?.model ?? preset.model) : undefined;
+          return h('div', { class: 'card set-card' },
+            setRow('External API (OpenAI-compatible)', 'Connect a self-hosted local server or a cloud OpenAI-compatible API (e.g. Google Gemini). Unloads local GGUF weights while active.', h('button', {
+              class: `switch ${extCfg?.enabled ? 'on' : ''}`, role: 'switch', 'aria-checked': String(!!extCfg?.enabled), type: 'button',
+              onclick: () => void saveExternal({ enabled: !extCfg?.enabled, baseUrl: urlIn.value, model: modelIn.value, ...(keyIn.value.trim() ? { apiKey: keyIn.value.trim() } : {}) }),
+            }, h('span', { class: 'knob' }))),
+            setRow('Provider', 'Preset endpoint configuration (does not overwrite a saved API key).', select([
+              { value: 'self-hosted', label: 'Self-hosted (local)' },
+              { value: 'google', label: 'Google Gemini' },
+              { value: 'custom', label: 'Custom OpenAI-compatible' },
+            ], curProvider, (v) => {
+              const p = v as ExternalProvider;
+              const next = EXT_PRESETS[p];
+              extProbeNote = '';
+              void saveExternal({
+                provider: p,
+                ...(next.baseUrl ? { baseUrl: next.baseUrl } : {}),
+                ...(next.model ? { model: next.model } : {}),
+                context: next.context,
+              });
+            }, { cls: 'sel-plain', width: 240 })),
+            setRow('API base URL', curProvider === 'google' ? 'Google AI OpenAI-compatible endpoint' : curProvider === 'self-hosted' ? 'Example: http://127.0.0.1:8080/v1' : 'Example: https://api.example.com/v1', urlIn),
+            setRow('API key', keySub, keyControls),
+            setRow('Model ID', availableModels.length ? `Pick from ${availableModels.length} models or enter a custom ID.` : `Server model name (e.g. ${preset.placeholderModel})`, h('div', { class: 'set-inline-wrap' }, ...modelControls)),
+            ...(curProvider === 'google' ? [
+              setRow('Free Tier rate limits', 'Auto-paces RPM/TPM windows and tracks daily RPD (resets midnight PT) based on your Free Tier limits.', h('button', {
+                class: `switch ${extCfg?.enforceGoogleLimits !== false ? 'on' : ''}`, role: 'switch', 'aria-checked': String(extCfg?.enforceGoogleLimits !== false), type: 'button',
+                onclick: () => void saveExternal({ enforceGoogleLimits: extCfg?.enforceGoogleLimits === false }),
+              }, h('span', { class: 'knob' }))),
+              setRow('Current model quota', curQuota?.note ? `${extCfg?.model ?? preset.model} · ${curQuota.note}` : (extCfg?.model ?? preset.model), h('div', { class: 'set-inline-wrap' },
+                buildQuotaStrip(extCfg?.model ?? preset.model),
+                h('button', {
+                  class: 'btn btn-sm btn-ghost', type: 'button',
+                  onclick: async () => {
+                    const updated = await window.lmx.externalQuotaReset();
+                    if (extCfg && updated) extCfg.quotas = updated;
+                    renderModels();
+                    toast('Local Google quota counters reset.');
+                  },
+                }, 'Reset counters'),
+              )),
+            ] : []),
+            setRow('Vision & PC screenshots', 'Attach live screenshots (PipeWire / Spectacle) to PC Maxxer turns.', h('button', {
+              class: `switch ${extCfg?.vision !== false && extCfg?.pcScreenshot !== false ? 'on' : ''}`, role: 'switch', 'aria-checked': String(extCfg?.vision !== false && extCfg?.pcScreenshot !== false), type: 'button',
+              onclick: () => {
+                const next = !(extCfg?.vision !== false && extCfg?.pcScreenshot !== false);
+                void saveExternal({ vision: next, pcScreenshot: next });
+              },
+            }, h('span', { class: 'knob' }))),
+            setRow('Connection & models', probeSub, h('div', { class: 'set-inline' }, probeMsg, h('button', {
+              class: 'btn btn-sm btn-ghost', type: 'button',
+              onclick: async () => {
+                probeMsg.textContent = 'Checking…';
+                const r = await window.lmx.externalBackendProbe(urlIn.value, keyIn.value.trim() || undefined);
+                if (r?.ok) {
+                  extCfg = await window.lmx.externalBackend();
+                  extProbeNote = r.models.length <= 4 ? `OK (${r.models.join(', ') || 'online'})` : `OK (${r.models.length} models)`;
+                  probeMsg.textContent = extProbeNote;
+                  renderControls();
+                  renderModels();
+                } else {
+                  extProbeNote = `Error (${r?.error ?? 'offline'})`;
+                  probeMsg.textContent = extProbeNote;
+                }
+              },
+            }, 'Test & fetch models'))),
+          );
+        })(),
       ),
       sec('models', 'layers', 'Models',
         ...tiers(),
@@ -1875,6 +2121,43 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
             [['auto', 'Auto-detect'], ['en', 'English'], ['es', 'Spanish'], ['de', 'German'], ['fr', 'French'], ['it', 'Italian'], ['pt', 'Portuguese'], ['nl', 'Dutch'], ['pl', 'Polish'], ['ru', 'Russian'], ['uk', 'Ukrainian'], ['sr', 'Serbian'], ['hr', 'Croatian'], ['tr', 'Turkish'], ['ar', 'Arabic'], ['hi', 'Hindi'], ['zh', 'Chinese'], ['ja', 'Japanese'], ['ko', 'Korean']].map(([value, label]) => ({ value, label })),
             store.load<string>('voiceLang', 'auto'), (v) => store.save('voiceLang', v), { cls: 'sel-plain', width: 220 })),
           voiceSettings(),
+          (() => {
+            const wwNote = h('span', { class: 'set-muted ww-status-text' }, wwStatus?.detail ?? 'openWakeWord ONNX via PipeWire');
+            const updateWw = async (patch: Partial<import('./api.js').WakeWordConfig>) => {
+              wwStatus = await window.lmx.wakeWordConfig(patch);
+              wwNote.textContent = wwStatus?.detail ?? '';
+              renderModels();
+            };
+            return h('div', null,
+              setRow('Wake word (openWakeWord)', 'Hands-free local listening via PipeWire (auto-pauses mic when Voice overlay opens).', h('button', {
+                class: `switch ${wwStatus?.enabled ? 'on' : ''}`, role: 'switch', 'aria-checked': String(!!wwStatus?.enabled), type: 'button',
+                onclick: () => void updateWw({ enabled: !wwStatus?.enabled }),
+              }, h('span', { class: 'knob' }))),
+              setRow('Wake phrase model', 'ONNX wake phrase model', select([
+                { value: 'hey_jarvis', label: 'Hey Jarvis' },
+                { value: 'alexa', label: 'Alexa' },
+                { value: 'hey_mycroft', label: 'Hey Mycroft' },
+                { value: 'hey_rhasspy', label: 'Hey Rhasspy' },
+              ], wwStatus?.model ?? 'hey_jarvis', (v) => void updateWw({ model: v }), { cls: 'sel-plain', width: 200 })),
+              setRow('Sensitivity threshold', 'Lower triggers more easily (0.38 recommended default).', h('div', { class: 'set-inline' },
+                select([
+                  { value: '0.3', label: '0.30 (high)' },
+                  { value: '0.38', label: '0.38 (balanced)' },
+                  { value: '0.5', label: '0.50 (strict)' },
+                  { value: '0.65', label: '0.65 (very strict)' },
+                ], String(wwStatus?.threshold ?? 0.38), (v) => void updateWw({ threshold: Number(v) }), { cls: 'sel-plain', width: 170 }),
+                h('button', {
+                  class: 'btn btn-sm btn-ghost', type: 'button',
+                  onclick: async () => {
+                    wwNote.textContent = 'Checking…';
+                    const r = await window.lmx.wakeWordCheck();
+                    wwNote.textContent = r ? `${r.ok ? 'OK' : 'WARN'}: ${r.detail}` : 'Check failed';
+                  },
+                }, 'Check'),
+              )),
+              h('div', { class: 'set-note' }, wwNote),
+            );
+          })(),
           h('div', { class: 'set-note' }, icon('info', 14), `Press the mic in the chat box to talk, and press it again to stop. Speech is turned into text on this ${PC} and never leaves it.`),
         ),
       ),
@@ -2217,7 +2500,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
   async function startVoicePc() {
     if (!(await pcAllowed(true))) return;
     const q = pcModel();
-    if (!q || !hasQwen4()) {
+    if (!extCfg?.enabled && (!q || !hasQwen4())) {
       toast('PC Maxxer (Voice) needs Qwen 4. Download it in Settings → Models first.');
       return;
     }
@@ -2250,7 +2533,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
       whisper: quickest,
       lang: store.load<string>('voiceLang', 'auto'),
       mic: store.load<string>('micId', 'default'),
-      gen: { model: q.id, variant: variantOf(q.id) ?? undefined, context: Math.max(contextLen(), Math.min(PC_MIN_CTX, ctxMax())), turbo: turboOf(q.id), think_limit: THINK[thinkLimit()] },
+      gen: { model: q?.id ?? 'qwen4-35b-a3b', variant: q ? variantOf(q.id) ?? undefined : undefined, context: Math.max(contextLen(), Math.min(PC_MIN_CTX, ctxMax())), turbo: q ? turboOf(q.id) : false, think_limit: THINK[thinkLimit()] },
     });
     if (!ok) toast('PC Maxxer (Voice) could not start. Is the engine running?');
   }
@@ -2262,7 +2545,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
   });
 
   async function setChatPc(v: boolean) {
-    if (v) {
+    if (v && !extCfg?.enabled) {
       const q = pcModel();
       if (!(await pcAllowed(false))) return;
       if (!q || !hasQwen4()) {
@@ -2344,7 +2627,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
 
   input.addEventListener('input', () => {
     const m = model();
-    if (m && haveModel() && !loadedId && !loading && !active && input.value.trim().length >= 2) loadModel(m.id);
+    if (!extCfg?.enabled && m && haveModel() && !loadedId && !loading && !active && input.value.trim().length >= 2) loadModel(m.id);
   });
   input.addEventListener('keydown', (e) => {
     if (e.key === 'Enter' && !e.shiftKey) {
@@ -2389,11 +2672,11 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
       return;
     }
     const m = model();
-    if (!m || !haveModel()) {
+    if (!extCfg?.enabled && (!m || !haveModel())) {
       toast(`Download ${short(m)} first — open Settings → Models to get it.`);
       return;
     }
-    if (isPcChat()) {
+    if (isPcChat() && !extCfg?.enabled) {
       const q = pcModel();
       if (!(await pcAllowed(false))) return;
       if (!q || !downloaded.has(q.id)) {
@@ -2405,7 +2688,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
         return;
       }
     }
-    if (isVideoChat() && m.tools === false) {
+    if (isVideoChat() && m?.tools === false) {
       toast(`${short(m)} cannot make videos. Switch to Qwen 4 in the model picker.`);
       return;
     }
@@ -2418,7 +2701,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
       }
       videoDraft = { id: cid, folder: ws };
     }
-    if (!isVideoChat() && !isPcChat() && chatTools() && m.tools !== false && !folderOf()) {
+    if (!isVideoChat() && !isPcChat() && chatTools() && m?.tools !== false && !folderOf()) {
       toast('Choose a folder for the AI to work in first.');
       if (!(await pickFolder())) return;
     }
@@ -2478,7 +2761,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     const m = (opts.model ? ctx.plan.models.find((x) => x.id === opts.model) : null) ?? (chat && !chat.video ? pickedModel() : model());
     return chat?.video && !canVideo(m) ? videoModel() ?? m : m;
   };
-  const pcRun = (chat: Chat, m: ModelRec) => !chat.video && !!(chat.pc ?? pcOn) && hasQwen4() && /^qwen4/i.test(m.id);
+  const pcRun = (chat: Chat, m: ModelRec) => !chat.video && !!(chat.pc ?? pcOn) && (!!extCfg?.enabled || (hasQwen4() && /^qwen4/i.test(m.id)));
   const roomFor = (chat: Chat, m: ModelRec) => (chat.video ? Math.max(contextLen(), Math.min(VIDEO_MIN_CTX, ctxMax())) : pcRun(chat, m) ? Math.max(contextLen(), Math.min(PC_MIN_CTX, ctxMax())) : contextLen());
 
   function requestFor(chat: Chat, m: ModelRec, id: string, list: EngineMsg[], opts: RunOpts) {
@@ -2505,9 +2788,11 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
 
   function run(chat: Chat, opts: RunOpts = {}) {
     const m = modelFor(opts, chat);
-    if (!m || !downloaded.has(m.id)) return;
+    if (!extCfg?.enabled && (!m || !downloaded.has(m.id))) return;
+    if (!m && !extCfg?.enabled) return;
+    const effModel = m ?? ({ id: `external:${extCfg!.model}`, name: extCfg!.model, tools: true } as ModelRec);
     if (chat.skills?.length && !opts.skill && !chat.video && !chat.jobId && !(chat.pc ?? pcOn)) {
-      void skillMenu.use(chat.skills, (opts.tools ?? chat.tools ?? toolsOn) && m.tools !== false).then((skill) => {
+      void skillMenu.use(chat.skills, (opts.tools ?? chat.tools ?? toolsOn) && effModel.tools !== false).then((skill) => {
         if (skill.left.length) toast(`${skill.left.join(', ')} ${skill.left.length === 1 ? 'is' : 'are'} too long for this chat's context, so the AI did not get ${skill.left.length === 1 ? 'it' : 'them'}. Turn tools on or pick a bigger context.`);
         if (!active) run(chat, { ...opts, skill });
       });
@@ -2518,10 +2803,10 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
       void prefetch(refs).then(() => run(chat, opts));
       return;
     }
-    if (!opts.hops && crowded(chat, m) && compact(chat, 'answer', opts)) return;
-    const usePc = pcRun(chat, m);
-    const useTools = usePc || ((opts.tools ?? chat.tools ?? toolsOn) && m.tools !== false);
-    chat.model = chat.model ?? m.id;
+    if (!opts.hops && crowded(chat, effModel) && compact(chat, 'answer', opts)) return;
+    const usePc = pcRun(chat, effModel);
+    const useTools = usePc || ((opts.tools ?? chat.tools ?? toolsOn) && effModel.tools !== false);
+    chat.model = chat.model ?? effModel.id;
     if (chat.video) {
       chat.vfmt = chat.vfmt ?? store.load<string>('videoFormat', 'tiktok');
       chat.vlen = chat.vlen ?? store.load<string>('videoLength', '5');
@@ -2539,7 +2824,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     chat.messages.push(reply);
     touch(chat);
     persist();
-    if (loadedId !== m.id) loading = true;
+    if (loadedId !== effModel.id) loading = true;
     renderAll();
     const el = chat === current ? msgs.querySelector<HTMLElement>(`[data-i="${chat.messages.length - 1}"]`) : null;
     const body = (el?.querySelector('.agent-steps, .md') as HTMLElement | null) ?? h('div', { class: reply.agent ? 'agent-steps' : 'md' });
@@ -2552,7 +2837,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     setBusy(true);
     const name = !chat.named && !chat.jobId && !opts.hops && chat.messages.filter((x) => x.role === 'user').length === 1;
     if (name) naming.set(id, chat);
-    whenFree(() => send({ ...requestFor(chat, m, id, historyFor(chat, chat.messages.indexOf(reply)), opts), fold: !usePc, ...(name ? { name } : {}) }), id);
+    whenFree(() => send({ ...requestFor(chat, effModel, id, historyFor(chat, chat.messages.indexOf(reply)), opts), fold: !usePc, ...(name ? { name } : {}) }), id);
   }
 
   function goOn(chat: Chat, msg: Msg, opts: RunOpts): boolean {
@@ -3505,6 +3790,30 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
       renderAll();
       return;
     }
+    if (m.type === 'wakeword_status') {
+      wwStatus = m as WakeWordStatus;
+      modelsView.querySelectorAll('.ww-status-text').forEach((el) => {
+        el.textContent = wwStatus?.detail ?? '';
+      });
+      return;
+    }
+    if (m.type === 'external_quota') {
+      if (extCfg && Array.isArray(m.quotas)) {
+        extCfg.quotas = m.quotas as GoogleQuotaUsage[];
+        if (!tbMenu.classList.contains('hidden')) renderTbMenu();
+        if (view === 'models') {
+          modelsView.querySelectorAll('.quota-strip-host').forEach((el) => {
+            el.replaceWith(buildQuotaStrip(extCfg!.model));
+          });
+        }
+      }
+      return;
+    }
+    if (m.type === 'quota_wait') {
+      const secs = Math.max(1, Math.ceil((Number(m.wait_ms) || 1000) / 1000));
+      toast(`Google ${String(m.reason ?? 'rpm').toUpperCase()} limit on ${m.model}: waiting ${secs}s…`);
+      return;
+    }
     if (m.type === 'prime_stopped') {
       primedFor = '';
       return;
@@ -3517,7 +3826,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
       loadedCtx = m.context ?? 0;
       gpuOff = loadedId && typeof m.gpu_off === 'string' ? m.gpu_off : null;
       loading = false;
-      if (loadedId) downloaded.add(loadedId);
+      if (loadedId && !m.external) downloaded.add(loadedId);
       if (was !== loadedId) {
         send({ type: 'memory' });
         primedFor = '';

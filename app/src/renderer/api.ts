@@ -89,6 +89,13 @@ export interface LmxBridge {
   pcPermission(): Promise<{ platform: string; accessibility: boolean; microphone: string; wayland: boolean } | null>;
   pcPermissionAsk(kind: 'accessibility' | 'microphone' | 'input'): Promise<boolean>;
   pcVoice(cfg: { whisper: string; lang: string; mic: string; gen: { model: string; variant?: string; context: number; turbo?: boolean; think_limit?: number } }): Promise<boolean>;
+  wakeWordStatus(): Promise<WakeWordStatus | null>;
+  wakeWordConfig(patch?: Partial<WakeWordConfig>): Promise<WakeWordStatus | null>;
+  wakeWordCheck(): Promise<{ ok: boolean; detail: string; python: string | null } | null>;
+  externalBackend(patch?: Partial<ExternalBackendPatch>): Promise<ExternalBackendCfg | null>;
+  externalBackendProbe(baseUrl?: string, apiKey?: string): Promise<{ ok: boolean; models: string[]; quotas?: GoogleQuotaUsage[]; error?: string } | null>;
+  externalQuota(): Promise<GoogleQuotaUsage[] | null>;
+  externalQuotaReset(model?: string): Promise<GoogleQuotaUsage[] | null>;
   videoPrefs(p: { fmt?: string; len?: string; sound?: string; voice?: string }): Promise<boolean>;
   imagesDir(): Promise<string | null>;
   copyImage(p: string): Promise<boolean>;
@@ -103,6 +110,76 @@ export interface AgentSettings {
   browser: 'hidden' | 'visible';
   search: 'duckduckgo' | 'bing' | 'brave';
   workspace: string;
+}
+
+export interface WakeWordConfig {
+  enabled: boolean;
+  model: string;
+  threshold: number;
+  vadThreshold: number;
+  patience: number;
+  sound: boolean;
+  pythonPath?: string;
+  audioSource?: string;
+}
+
+export interface WakeWordStatus {
+  enabled: boolean;
+  running: boolean;
+  paused: boolean;
+  model: string;
+  threshold: number;
+  sound: boolean;
+  python: string | null;
+  detail: string;
+}
+
+export type ExternalProvider = 'self-hosted' | 'google' | 'custom';
+
+export interface GoogleQuotaUsage {
+  id: string;
+  bucket: string;
+  name: string;
+  rpmUsed: number;
+  rpmLimit: number;
+  tpmUsed: number;
+  tpmLimit: number;
+  rpdUsed: number;
+  rpdLimit: number;
+  freeTier: boolean;
+  known: boolean;
+  resetDatePt: string;
+  note?: string;
+}
+
+export interface ExternalBackendPatch {
+  enabled: boolean;
+  provider: ExternalProvider;
+  baseUrl: string;
+  model: string;
+  apiKey: string;
+  vision: boolean;
+  pcScreenshot: boolean;
+  context: number;
+  enforceGoogleLimits: boolean;
+}
+
+export interface ExternalBackendCfg {
+  enabled: boolean;
+  provider: ExternalProvider;
+  providerLabel: string;
+  baseUrl: string;
+  model: string;
+  models: string[];
+  hasApiKey: boolean;
+  apiKeyMask: string;
+  hasEnvKey: boolean;
+  envKeyName: string | null;
+  vision: boolean;
+  pcScreenshot: boolean;
+  context: number;
+  enforceGoogleLimits: boolean;
+  quotas: GoogleQuotaUsage[];
 }
 
 export type DlStatus = 'missing' | 'downloading' | 'checking' | 'verifying' | 'preparing' | 'paused' | 'done' | 'error';

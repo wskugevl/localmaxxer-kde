@@ -44,7 +44,12 @@ export function variantsOf(model: string): DlState[] {
   return items.filter((x) => x.model === model && !x.drafter);
 }
 
-export const hasQwen4 = (): boolean => items.some((x) => /^qwen4/i.test(x.model) && !x.drafter && x.status === 'done');
+let externalQwenOn = false;
+export function setExternalQwen(on: boolean): void {
+  externalQwenOn = on;
+  notifyDownloads();
+}
+export const hasQwen4 = (): boolean => externalQwenOn || items.some((x) => /^qwen4/i.test(x.model) && !x.drafter && x.status === 'done');
 
 export function onDownloads(cb: () => void): void {
   subs.add(cb);

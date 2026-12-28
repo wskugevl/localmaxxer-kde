@@ -10,10 +10,13 @@ import { DocResult, readDoc, writeDoc } from './docs';
 import { Downloads, VariantSpec } from './downloads';
 import { GgufProbe, headerFile, hubSearch, probeGguf, quantVariants, repoListing } from './hub';
 import { EngineProcess } from './engine';
+import { ExternalBackend, ExternalBackendCfg } from './externalBackend';
 import { PcOverlay } from './pcOverlay';
 import { Skills } from './skills';
 import { Vault, WipeJob, runPendingWipe, scheduleWipe, validPin } from './vault';
 import { VideoMaker, VideoToolResult } from './video';
+import { WakeWordConfig, WakeWordService } from './wakeword';
+import { configureWaylandSwitches } from './waylandOverlay';
 
 runPendingWipe();
 
@@ -73,7 +76,71 @@ function engineRequest(msg: Record<string, unknown>, types: string[], ms: number
     engineWait.set(id, { types, done: (m) => { clearTimeout(timer); resolve(m); } });
   });
 }
-const pcOverlay = new PcOverlay(ORIGIN, (m) => engine?.send(m) ?? false, engineRequest, (m) => toUI(m));
+let engineLoaded = false;
+
+async function ensureEngineUnloaded(): Promise<void> {
+  if (!engine || !engineLoaded) return;
+  try {
+    await engineRequest({ type: 'unload', id: `unl-${crypto.randomBytes(4).toString('hex')}` }, ['model_state'], 4_000);
+  } catch {
+  }
+  engineLoaded = false;
+}
+
+async function runExternalBrowserTool(m: { id: string; call: string; name: string; args?: Record<string, string>; workspace?: string }): Promise<DocResult> {
+  const a = m.args ?? {};
+  const args = m.name === 'web_search' ? { action: 'search', query: a.query ?? '' } : m.name === 'web_fetch' ? { action: 'open', url: a.url ?? '' } : a;
+  return Promise.race([
+    agentBrowser.run(args, { workspace: m.workspace }),
+    new Promise<DocResult>((resolve) => setTimeout(() => resolve({ ok: false, text: 'The page took too long and was skipped.', title: 'Page timed out' }), 60_000)),
+  ]);
+}
+
+const externalBackend = new ExternalBackend(undefined, {
+  emit: (m) => {
+    pcOverlay.engineMessage(m);
+    if (typeof m.id === 'string' && pcOverlay.owns(m.id)) {
+      const hidden = pcOverlay.hides(m.id);
+      pcOverlay.onEngine(m);
+      if (hidden) return;
+    }
+    toUI(m);
+  },
+  ensureEngineUnloaded,
+  engineRequest,
+  runBrowserTool: runExternalBrowserTool,
+  defaultWorkspace: () => settings.agentWorkspace ?? defaultWorkspace(),
+  quotaFile: () => path.join(app.getPath('userData'), 'google-quotas.json'),
+});
+
+const wakeWord = new WakeWordService();
+const emitWakeWordStatus = () => toUI({ type: 'wakeword_status', ...wakeWord.status() });
+wakeWord.on('ready', emitWakeWordStatus);
+wakeWord.on('paused', emitWakeWordStatus);
+wakeWord.on('resumed', emitWakeWordStatus);
+wakeWord.on('error_msg', emitWakeWordStatus);
+wakeWord.on('wake', (ev) => {
+  emitWakeWordStatus();
+  if (pcOverlay.running()) return;
+  toUI({ type: 'wakeword_triggered', ...ev });
+});
+
+const routeSend = (m: Record<string, unknown>): boolean => {
+  if (m.type === 'load' && externalBackend.guardLocalLoad(m)) return false;
+  if (externalBackend.isEnabled() && externalBackend.handleMessage(m)) return true;
+  return engine?.send(m) ?? false;
+};
+
+const pcOverlay = new PcOverlay(
+  ORIGIN,
+  routeSend,
+  engineRequest,
+  (m) => toUI(m),
+  (active) => {
+    if (active) wakeWord.pause();
+    else wakeWord.resume();
+  },
+);
 
 interface Settings {
   modelsDir?: string;
@@ -81,6 +148,8 @@ interface Settings {
   agentSearch?: SearchEngine;
   agentWorkspace?: string;
   maxSpeed?: boolean;
+  wakeWord?: Partial<WakeWordConfig>;
+  externalBackend?: Partial<ExternalBackendCfg>;
 }
 
 function settingsFile(): string {
@@ -97,14 +166,19 @@ function loadSettings(): Settings {
 
 function saveSettings(s: Settings): void {
   try {
-    fsSync.mkdirSync(path.dirname(settingsFile()), { recursive: true });
-    fsSync.writeFileSync(settingsFile(), JSON.stringify(s, null, 2));
+    const file = settingsFile();
+    fsSync.mkdirSync(path.dirname(file), { recursive: true });
+    fsSync.writeFileSync(file, JSON.stringify(s, null, 2), { mode: 0o600 });
+    if (process.platform !== 'win32') {
+      try { fsSync.chmodSync(file, 0o600); } catch {}
+    }
   } catch {
   }
 }
 
 function defaultModelsDir(): string {
-  if (!app.isPackaged) return process.env.LMX_MODELS ? path.resolve(process.env.LMX_MODELS) : path.resolve(__dirname, '..', '..', '..', 'models');
+  if (process.env.LMX_MODELS) return path.resolve(process.env.LMX_MODELS);
+  if (!app.isPackaged) return path.resolve(__dirname, '..', '..', '..', 'models');
   if (process.platform === 'win32') return path.join(process.env.LOCALAPPDATA ?? app.getPath('userData'), 'LocalMaxxer', 'models');
   if (process.platform === 'darwin') return path.join(app.getPath('home'), 'Library', 'Application Support', 'LocalMaxxer', 'models');
   return path.join(process.env.XDG_DATA_HOME || path.join(app.getPath('home'), '.local', 'share'), 'LocalMaxxer', 'models');
@@ -467,7 +541,14 @@ function speak(voice: string, lines: string[], files: string[]): Promise<Record<
 function startEngine(): void {
   engine = new EngineProcess(enginePath(), { LMX_MODELS: modelsDir(), ...(fullSpeed() ? { LMX_ALLCORES: '1' } : { LMX_NOPIPE: '1' }) });
   engine.on('message', (m) => {
-    if (m && typeof m === 'object') pcOverlay.engineMessage(m);
+    if (m && typeof m === 'object') {
+      if (m.type === 'model_state') {
+        engineLoaded = m.loaded === true && !m.external;
+        if (externalBackend.isEnabled() && !m.external) return;
+      }
+      externalBackend.onEngineEvent(m);
+      pcOverlay.engineMessage(m);
+    }
     if (m && typeof m.id === 'string' && ttsWait.has(m.id)) {
       const w = ttsWait.get(m.id);
       if (m.type === 'tts_done') {
@@ -503,6 +584,13 @@ function startEngine(): void {
       void downloads.repair(model);
       return;
     }
+    if (m && typeof m === 'object' && m.type === 'hello' && externalBackend.isEnabled()) {
+      toUI(m);
+      const sync = externalBackend.syntheticModelState('status');
+      pcOverlay.engineMessage(sync);
+      toUI(sync);
+      return;
+    }
     toUI(m);
   });
   const logFile = path.join(app.getPath('userData'), 'engine.log');
@@ -528,6 +616,7 @@ function startEngine(): void {
 
 app.setName('LocalMaxxer');
 if (process.platform === 'win32') app.setAppUserModelId('LocalMaxxer');
+configureWaylandSwitches(app);
 app.commandLine.appendSwitch('disable-features', 'MediaRouter,DialMediaRouteProvider,CastMediaRouteProvider,WebRtcHideLocalIpsWithMdns,GlobalMediaControls');
 app.commandLine.appendSwitch('force-webrtc-ip-handling-policy', 'disable_non_proxied_udp');
 const PURGE_FLAG = (): string => path.join(app.getPath('userData'), 'purge-local-storage');
@@ -562,6 +651,8 @@ if (!gotLock) {
 
   app.whenReady().then(() => {
     settings = loadSettings();
+    if (settings.externalBackend) void externalBackend.updateConfig(settings.externalBackend);
+    if (settings.wakeWord) wakeWord.updateConfig(settings.wakeWord);
     agentBrowser.engine = settings.agentSearch ?? 'duckduckgo';
     protocol.handle('lmx', serveUI);
     videoMaker.init();
@@ -647,6 +738,15 @@ ipcMain.handle('lmx:videoPrefs', (e, p: unknown) => {
           if (fsSync.existsSync(l)) im.init = l;
         }
         delete im.edit_of;
+      }
+      if (type === 'load' && externalBackend.guardLocalLoad(msg as Record<string, unknown>)) return true;
+      if (externalBackend.isEnabled() && (type === 'generate' || type === 'cancel' || type === 'tool_decision' || type === 'tool_answer' || type === 'pc_prime')) {
+        if (type === 'generate') {
+          const g = msg as { id?: unknown; agent?: { pc?: unknown } };
+          if (g.agent?.pc === true && typeof g.id === 'string') pcOverlay.start(g.id);
+        }
+        if (type === 'tool_answer') pcOverlay.answered((msg as { id?: unknown }).id);
+        return externalBackend.handleMessage(msg as Record<string, unknown>);
       }
       if (type === 'generate') {
         const g = msg as { id?: unknown; agent?: { pc?: unknown } };
@@ -970,6 +1070,44 @@ ipcMain.handle('lmx:videoPrefs', (e, p: unknown) => {
       return false;
     });
 
+    ipcMain.handle('lmx:wakeWordStatus', (e) => (fromOurUI(e.senderFrame?.url) ? wakeWord.status() : null));
+    ipcMain.handle('lmx:wakeWordConfig', (e, patch: unknown) => {
+      if (!fromOurUI(e.senderFrame?.url)) return null;
+      if (patch && typeof patch === 'object') {
+        const st = wakeWord.updateConfig(patch as Partial<WakeWordConfig>);
+        settings = { ...settings, wakeWord: wakeWord.getConfig() };
+        saveSettings(settings);
+        return st;
+      }
+      return wakeWord.status();
+    });
+    ipcMain.handle('lmx:wakeWordCheck', async (e) => (fromOurUI(e.senderFrame?.url) ? wakeWord.check() : null));
+
+    ipcMain.handle('lmx:externalBackend', async (e, patch: unknown) => {
+      if (!fromOurUI(e.senderFrame?.url)) return null;
+      if (patch && typeof patch === 'object') {
+        await externalBackend.updateConfig(patch as Partial<ExternalBackendCfg>);
+        settings = { ...settings, externalBackend: externalBackend.getStoredConfig() };
+        saveSettings(settings);
+        return externalBackend.getPublicConfig();
+      }
+      return externalBackend.getPublicConfig();
+    });
+    ipcMain.handle('lmx:externalBackendProbe', async (e, baseUrl: unknown, apiKey: unknown) => {
+      if (!fromOurUI(e.senderFrame?.url)) return null;
+      const res = await externalBackend.probe(typeof baseUrl === 'string' ? baseUrl : undefined, typeof apiKey === 'string' ? apiKey : undefined);
+      if (res.ok) {
+        settings = { ...settings, externalBackend: externalBackend.getStoredConfig() };
+        saveSettings(settings);
+      }
+      return res;
+    });
+    ipcMain.handle('lmx:externalQuota', (e) => (fromOurUI(e.senderFrame?.url) ? externalBackend.getQuotaSnapshot() : null));
+    ipcMain.handle('lmx:externalQuotaReset', (e, model: unknown) => {
+      if (!fromOurUI(e.senderFrame?.url)) return null;
+      return externalBackend.resetQuotas(typeof model === 'string' && model.trim() ? model.trim() : undefined);
+    });
+
     ipcMain.handle('lmx:pcVoice', (e, cfg: unknown) => {
       if (!fromOurUI(e.senderFrame?.url) || !cfg || typeof cfg !== 'object') return false;
       const c = cfg as { whisper?: unknown; lang?: unknown; mic?: unknown; gen?: { model?: unknown; variant?: unknown; context?: unknown; turbo?: unknown; think_limit?: unknown } };
@@ -1089,6 +1227,7 @@ ipcMain.handle('lmx:videoPrefs', (e, p: unknown) => {
     });  });
 
   app.on('before-quit', () => {
+    wakeWord.stop();
     agentBrowser.close();
     engine?.stop();
   });

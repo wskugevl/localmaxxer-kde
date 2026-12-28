@@ -41,17 +41,23 @@ function titlebar(): HTMLElement {
     const m = plan?.models.find((x) => x.id === id);
     return m?.short ?? m?.name ?? id ?? '';
   };
+  let externalLabel: string | null = null;
+  let externalProvider: string | null = null;
   const render = () => {
-    const on = !!loaded || image;
+    const on = !!loaded || image || !!externalLabel;
     pill.classList.toggle('ok', on && !offline);
-    pill.classList.toggle('bad', offline);
+    pill.classList.toggle('bad', offline && !externalLabel);
     pill.classList.toggle('busy', busy || imaging);
-    label.textContent = offline ? 'Engine offline' : imaging ? 'Making an image…' : busy ? 'Loading…' : loaded ? `${withBits(nameOf(loaded), variant)} loaded` : image ? 'Qwen-Image-2.1 loaded' : 'No model loaded';
+    label.textContent = externalLabel
+      ? `${externalProvider || 'External API'} · ${externalLabel}`
+      : offline ? 'Engine offline' : imaging ? 'Making an image…' : busy ? 'Loading…' : loaded ? `${withBits(nameOf(loaded), variant)} loaded` : image ? 'Qwen-Image-2.1 loaded' : 'No model loaded';
   };
   on((m) => {
     if (m.type === 'hello') offline = false;
     if (m.type === 'engine_status') offline = !m.running;
     if (m.type === 'model_state') {
+      externalLabel = m.external && m.loaded ? String(m.model ?? 'model').replace(/^external:/, '') : null;
+      externalProvider = m.external && m.loaded ? String(m.variant ?? 'External API') : null;
       loaded = m.loaded ? (m.model as string) : null;
       variant = m.loaded ? ((m.variant as string | null) ?? null) : null;
       image = !!m.image && !m.loaded;
@@ -68,6 +74,9 @@ function titlebar(): HTMLElement {
       pcIc.classList.toggle('dim', !m.on || !m.ready);
       pcBtn.classList.toggle('on', !!m.on && !!m.ready);
       pcBtn.classList.toggle('wait', !!m.on && !m.ready);
+    }
+    if (m.type === 'wakeword_triggered') {
+      window.dispatchEvent(new CustomEvent('lmx:pcvoice'));
     }
     if (m.type === 'error') busy = false;
     render();
