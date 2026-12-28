@@ -41,7 +41,7 @@ const REPLAY: usize = 160;
 const WINDOW: usize = 128;
 const MAGIC: &[u8; 8] = b"LMXDS002";
 const GIB: u64 = 1 << 30;
-const SPARE: u64 = if cfg!(target_os = "linux") { 800 << 20 } else { 400 << 20 };
+const SPARE: u64 = 800 << 20;
 const LEAST_VRAM: u64 = 6 * GIB + GIB / 2;
 
 pub fn fits(vram: u64) -> bool {
@@ -100,9 +100,6 @@ fn layered(v: &[f32]) -> Vec<f32> {
 
 impl Deep {
     pub fn open(file: &Path, gpu: usize, vram: u64, context: usize, usage: Option<Vec<f32>>, tok: &crate::tokenizer::Tokenizer, turbo: bool) -> Result<Deep, String> {
-        if cfg!(target_os = "macos") {
-            return Err("DeepSeek does not run on a Mac yet. Pick Qwen 4 or LFM2.5 instead.".into());
-        }
         if !can_run() {
             return Err("DeepSeek needs a processor with AVX2, which almost every PC made since 2014 has.".into());
         }

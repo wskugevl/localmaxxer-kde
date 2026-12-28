@@ -13,7 +13,7 @@ interface LockFile {
 export type UnlockResult = { ok: true; data: Record<string, unknown> } | { ok: false; left: number; wipe: boolean; unsaved?: boolean };
 
 const MAX_FAILS = 3;
-const MARKER = process.platform === 'linux' ? path.join(process.env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config'), 'localmaxxer-panic.json') : process.platform === 'darwin' ? path.join(os.homedir(), 'Library', 'Application Support', 'localmaxxer-panic.json') : path.join(os.tmpdir(), 'localmaxxer-panic.json');
+const MARKER = path.join(process.env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config'), 'localmaxxer-panic.json');
 const MAX_WIPES = 3;
 
 function derive(pin: string, salt: Buffer): Buffer {

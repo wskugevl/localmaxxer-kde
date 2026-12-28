@@ -441,7 +441,7 @@ export class Downloads extends EventEmitter {
     const engine = this.paths.engine();
     const st = fs.statSync(engine);
     const dir = this.paths.home();
-    const end = process.platform === 'win32' ? '.exe' : '';
+    const end = '';
     const name = `lmx-download-${Math.round(st.mtimeMs).toString(36)}${end}`;
     const exe = path.join(dir, name);
     fs.mkdirSync(dir, { recursive: true });
@@ -454,7 +454,7 @@ export class Downloads extends EventEmitter {
         }
       }
       fs.copyFileSync(engine, exe + '.new');
-      if (process.platform !== 'win32') fs.chmodSync(exe + '.new', 0o755);
+      fs.chmodSync(exe + '.new', 0o755);
       fs.renameSync(exe + '.new', exe);
     }
     return exe;
@@ -463,7 +463,7 @@ export class Downloads extends EventEmitter {
   private launch(l: Live): void {
     const env = { ...process.env };
     if (env.APPIMAGE) delete env.LD_LIBRARY_PATH;
-    const child = spawn(this.helper(), ['download', this.jobOf(l.variant)], { detached: true, stdio: 'ignore', windowsHide: true, cwd: this.paths.home(), env });
+    const child = spawn(this.helper(), ['download', this.jobOf(l.variant)], { detached: true, stdio: 'ignore', cwd: this.paths.home(), env });
     child.on('error', () => {
       l.tries = 99;
       l.heard = 0;

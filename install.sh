@@ -122,28 +122,6 @@ install_linux() {
   mv "$tmp/x/LocalMaxxer" "$dir"
   rm -rf "$dir.old"
 
-  flags=""
-  if [ "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null || echo 0)" = 1 ]; then
-    prof=/etc/apparmor.d/localmaxxer
-    if [ -f "$prof" ] && grep -qF "\"$dir/localmaxxer\"" "$prof"; then
-      :
-    elif [ -z "${LMX_NO_SUDO:-}" ] && have sudo && { [ -x /usr/sbin/apparmor_parser ] || [ -x /sbin/apparmor_parser ]; } \
-      && say "Your Linux blocks app sandboxes unless AppArmor has a rule for the app (VS Code and Chrome use the same rule)." \
-      && ask "Add that rule for LocalMaxxer now? It asks for your password once."; then
-      printf 'abi <abi/4.0>,\ninclude <tunables/global>\n\nprofile localmaxxer "%s/localmaxxer" flags=(unconfined) {\n  userns,\n\n  include if exists <local/localmaxxer>\n}\n' "$dir" >"$tmp/aa"
-      if sudo install -m 644 "$tmp/aa" "$prof" && sudo apparmor_parser -r "$prof"; then
-        say "Added the AppArmor rule."
-      else
-        flags=" --no-sandbox"
-      fi
-    else
-      flags=" --no-sandbox"
-    fi
-    if [ -n "$flags" ]; then
-      warn "LocalMaxxer will run without Chromium's sandbox. Run this installer again and allow the AppArmor rule to turn it on."
-    fi
-  fi
-
   lmx_env_dir="${XDG_CONFIG_HOME:-$HOME/.config}/localmaxxer-kde"
   lmx_env_file="$lmx_env_dir/env"
   if [ ! -f "$lmx_env_file" ] && { [ -n "${LMX_MODELS:-}" ] || [ -n "${LMX_WAKEWORD_PYTHON:-}" ] || [ -n "${LMX_PORTAL_TOKEN:-}" ] || [ -n "${LMX_KEYMAP:-}" ]; }; then
@@ -173,17 +151,13 @@ if [ -f "$LMX_ENV_FILE" ]; then
     [ -z "$lmx_cur" ] && export "$lmx_key=$lmx_val"
   done < "$LMX_ENV_FILE"
 fi
-if [ "${LMX_OZONE:-}" = "x11" ]; then
-  OZONE_FLAG="--ozone-platform=x11"
-elif [ -n "${WAYLAND_DISPLAY:-}" ]; then
+if [ -n "${WAYLAND_DISPLAY:-}" ]; then
   OZONE_FLAG="--ozone-platform-hint=auto --enable-transparent-visuals"
-elif [ -n "${DISPLAY:-}" ]; then
-  OZONE_FLAG="--ozone-platform=x11"
 else
   OZONE_FLAG=""
 fi
 EOF_LAUNCHER
-  printf 'exec "%s/localmaxxer"%s $OZONE_FLAG "$@"\n' "$dir" "$flags" >>"$bin/localmaxxer"
+  printf 'exec "%s/localmaxxer" $OZONE_FLAG "$@"\n' "$dir" >>"$bin/localmaxxer"
   chmod 755 "$bin/localmaxxer"
   icons="$share/icons/hicolor/256x256/apps"
   apps="$share/applications"
@@ -229,81 +203,27 @@ EOF
   fi
 }
 
-install_macos() {
-  [ "$(sysctl -n hw.optional.arm64 2>/dev/null || echo 0)" = 1 ] || die "LocalMaxxer needs a Mac with Apple Silicon (M1 or newer). Intel Macs are not supported."
-  [ "$(sw_vers -productVersion | cut -d. -f1)" -ge 13 ] || die "LocalMaxxer needs macOS 13 or newer. Update macOS, then try again."
-  say "Detected a Mac with Apple Silicon."
-  tmp="$(mktemp -d)"
-  trap 'hdiutil detach -quiet "$tmp/vol" 2>/dev/null; rm -rf "$tmp"' EXIT
-  trap 'exit 130' INT TERM
-  asset=LocalMaxxer-macos-arm64.dmg
-  pkg="$tmp/$asset"
-  if [ -n "${LMX_DMG:-}" ]; then
-    [ -f "$LMX_DMG" ] || die "$LMX_DMG does not exist."
-    cp "$LMX_DMG" "$pkg"
-    if [ -f "$LMX_DMG.sha256" ]; then cp "$LMX_DMG.sha256" "$tmp/sum"; fi
-  else
-    say "Downloading the latest release..."
-    fetch "$BASE/$asset" "$pkg" || die "Could not download LocalMaxxer. Check your connection, then try again."
-    fetch "$BASE/$asset.sha256" "$tmp/sum" || die "Could not download the checksum. Nothing was installed."
-  fi
-  if [ -f "$tmp/sum" ]; then
-    [ "$(sha256_of "$pkg")" = "$(cut -d' ' -f1 "$tmp/sum")" ] || die "The download does not match its SHA-256 checksum. Nothing was installed."
-    say "Checksum verified."
-  fi
-  mkdir -p "$tmp/vol"
-  hdiutil attach -quiet -nobrowse -readonly -mountpoint "$tmp/vol" "$pkg" || die "The download could not be opened."
-  ours() { [ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$1/Contents/Info.plist" 2>/dev/null)" = org.localmaxxer.app ]; }
-  ours "$tmp/vol/LocalMaxxer.app" || die "The download does not look like LocalMaxxer."
-  dest="${LMX_INSTALL_DIR:-/Applications/LocalMaxxer.app}"
-  if [ -z "${LMX_INSTALL_DIR:-}" ] && [ ! -w /Applications ]; then dest="$HOME/Applications/LocalMaxxer.app"; fi
-  mkdir -p "$(dirname "$dest")"
-  if [ -e "$dest" ] && ! ours "$dest"; then die "$dest already exists and is not LocalMaxxer. Move it away, then try again."; fi
-  say "Installing..."
-  ditto "$tmp/vol/LocalMaxxer.app" "$tmp/LocalMaxxer.app"
-  if pgrep -f "$dest/Contents/" >/dev/null 2>&1; then
-    say "Closing the running LocalMaxxer..."
-    pkill -f "$dest/Contents/" 2>/dev/null || true
-    sleep 2
-    pkill -9 -f "$dest/Contents/" 2>/dev/null || true
-  fi
-  if [ -e "$dest" ]; then mv "$dest" "$tmp/old.app"; fi
-  mv "$tmp/LocalMaxxer.app" "$dest" || { [ -e "$tmp/old.app" ] && mv "$tmp/old.app" "$dest"; die "Could not write to $(dirname "$dest")."; }
-  echo
-  printf '  \033[32mInstalled to %s\033[0m\n' "$dest"
-  say "Uninstall any time with: bash \"$dest/Contents/Resources/uninstall.sh\""
-  echo
-  if [ -z "${LMX_NO_LAUNCH:-}" ]; then
-    say "Opening LocalMaxxer..."
-    open "$dest" || true
-  fi
-}
-
-printf '\n  \033[33mLocalMaxxer\033[0m  fast local AI for 8 GB GPUs\n\n'
+printf '\n  \033[33mLocalMaxxer KDE\033[0m  Linux KDE Plasma 6 Wayland · AMD Radeon (Vulkan RADV)\n\n'
 
 os="$(uname -s)"
 arch="$(uname -m)"
 case "$arch" in x86_64|amd64) arch=x64 ;; aarch64|arm64) arch=arm64 ;; esac
 case "$os" in
   Linux) ;;
-  Darwin)
-    install_macos
-    exit 0 ;;
-  *) die "This installer is for Linux. On Windows, run this in PowerShell:
-    irm https://raw.githubusercontent.com/$REPO/main/install.ps1 | iex" ;;
+  *) die "This fork supports Linux x86_64 with KDE Plasma 6 Wayland and AMD Radeon GPUs only." ;;
 esac
 asset="LocalMaxxer-linux-$arch.tar.gz"
 say "Detected Linux ($arch)."
 
 if [ "$arch" != x64 ] && [ -z "${LMX_TARBALL:-}" ]; then
-  die "ARM Linux is not supported yet: LocalMaxxer's engine currently needs an Intel or AMD x86-64 CPU with AVX2."
+  die "Only x86_64 Linux with AVX2 is supported."
 fi
 
-grep -qw avx2 /proc/cpuinfo || die "Your CPU has no AVX2. LocalMaxxer needs an Intel Core 4th gen (Haswell) or newer, or any AMD Ryzen."
+grep -qw avx2 /proc/cpuinfo || die "Your CPU has no AVX2. LocalMaxxer KDE needs an x86_64 CPU with AVX2."
 glibc="$(ldd --version 2>&1 | head -1 | grep -oE '[0-9]+\.[0-9]+$' || true)"
-[ -n "$glibc" ] || die "LocalMaxxer needs a glibc-based Linux (Ubuntu, Debian, Fedora, Arch, openSUSE and most others). Alpine is not supported."
+[ -n "$glibc" ] || die "LocalMaxxer KDE needs a glibc-based Linux (Arch/CachyOS, Fedora, openSUSE, Debian, Ubuntu). Alpine is not supported."
 if [ "$(printf '%s\n2.35\n' "$glibc" | sort -V | head -1)" != 2.35 ]; then
-  die "Your Linux is too old (glibc $glibc). LocalMaxxer needs glibc 2.35 or newer: Ubuntu 22.04+, Debian 12+, Fedora 36+."
+  die "Your Linux is too old (glibc $glibc). LocalMaxxer KDE needs glibc 2.35 or newer."
 fi
 vk=no
 for d in /usr/lib/x86_64-linux-gnu /usr/lib64 /usr/lib /lib/x86_64-linux-gnu; do
@@ -314,13 +234,12 @@ for d in /usr/share/vulkan/icd.d /etc/vulkan/icd.d /usr/local/share/vulkan/icd.d
   if ls "$d"/*.json >/dev/null 2>&1; then icd=yes; fi
 done
 if [ "$vk" = no ] || [ "$icd" = no ]; then
-  warn "No Vulkan driver found. LocalMaxxer needs one to use your GPU. Install it with:"
-  if have apt-get; then warn "  sudo apt install libvulkan1 mesa-vulkan-drivers"
+  warn "No Vulkan driver found. Install Mesa RADV (AMD):"
+  if have pacman; then warn "  sudo pacman -S vulkan-icd-loader vulkan-radeon"
   elif have dnf; then warn "  sudo dnf install vulkan-loader mesa-vulkan-drivers"
-  elif have pacman; then warn "  sudo pacman -S vulkan-icd-loader vulkan-radeon   (Intel: vulkan-intel)"
+  elif have apt-get; then warn "  sudo apt install libvulkan1 mesa-vulkan-drivers"
   elif have zypper; then warn "  sudo zypper install libvulkan1 libvulkan_radeon"
   fi
-  note "NVIDIA cards get Vulkan from NVIDIA's own driver."
 fi
 
 tmp="$(mktemp -d 2>/dev/null || mktemp -d -t lmx)"

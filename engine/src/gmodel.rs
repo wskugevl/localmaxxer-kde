@@ -2,7 +2,7 @@ use crate::gpu::{self, Gpu, GpuWeight, Push};
 use crate::model::Model;
 use ash::vk;
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Instant;
 
 pub const NB: usize = 256;
@@ -111,7 +111,6 @@ pub struct GpuModel {
     state_bytes: Vec<(vk::Buffer, u64)>,
     snap_bufs: Vec<vk::Buffer>,
     base_bufs: Vec<vk::Buffer>,
-    trail_bufs: Vec<vk::Buffer>,
     hin: (u64, vk::Buffer, *mut u8),
     hout: (u64, vk::Buffer, *mut u8),
     dm: Dims,
@@ -282,9 +281,7 @@ impl GpuModel {
                 gpu::upload_weight(&mut g, wt.ty, wt.rows, wt.cols, wt.row_bytes(), wt.bytes())?
             };
             w.insert(name.clone(), gw);
-            if !cfg!(windows) {
-                cpu.release_mapped(wt);
-            }
+            cpu.release_mapped(wt);
         }
         if !w.contains_key("output.weight") {
             let (_, wt) = cpu.weights().find(|(n, _)| *n == "token_embd.weight").ok_or("model has no output head")?;
@@ -578,13 +575,9 @@ impl GpuModel {
         state_bytes.push((pb, hl));
         let mut snap_bufs = Vec::with_capacity(state_bytes.len());
         let mut base_bufs = Vec::with_capacity(state_bytes.len());
-        let mut trail_bufs = Vec::new();
         for &(_, n) in &state_bytes {
             snap_bufs.push(g.buffer(n)?.1);
             base_bufs.push(g.buffer(n)?.1);
-            if cfg!(windows) {
-                trail_bufs.push(g.buffer(n)?.1);
-            }
         }
         let hin = g.host_buffer(((ho.brope + (NB / 4 + 2) * dm.rd) * 4) as u64)?;
         let bank_host = if bank_sc.is_empty() { None } else { Some((g.host_buffer(((ho.brope + (NB / 4 + 2) * dm.rd) * 4) as u64)?, g.readback_buffer(((NB * (dm.h + dm.ne) + c.vocab) * 4) as u64)?)) };
@@ -645,7 +638,7 @@ impl GpuModel {
         class_size.sort_unstable();
         class_size.dedup();
         let layer_class: Vec<usize> = layer_size.iter().map(|s| class_size.iter().position(|x| x == s).unwrap_or(0)).collect();
-        let margin = std::env::var("LMX_MARGIN_MB").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(if cfg!(target_os = "macos") { (vram_budget / 5 >> 20).clamp(1200, 2500) } else if cfg!(target_os = "linux") { 800 } else { 400 }) << 20;
+        let margin = std::env::var("LMX_MARGIN_MB").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(800) << 20;
         let dfl_plan = draft;
         let mtp_extra = if mtp || dfl_plan { state_bytes.iter().map(|s| s.1).sum::<u64>() * if dfl_plan { DF_CK } else { 1 } + (8 * c.vocab * 4) as u64 } else { 0 } + if dfl_plan { 520u64 << 20 } else { 0 };
         let free = vram_budget.saturating_sub(g.vram_used + margin + mtp_extra);
@@ -698,7 +691,6 @@ impl GpuModel {
             state_bytes,
             snap_bufs,
             base_bufs,
-            trail_bufs,
             hin,
             hout,
             dm,
@@ -792,7 +784,7 @@ impl GpuModel {
         if gpu_exp && n > 0 {
             gm.pick_moe()?;
         }
-        let radv_gfx12 = cfg!(target_os = "linux") && gm.g.name.contains("RADV GFX12");
+        let radv_gfx12 = gm.g.name.contains("RADV GFX12");
         let no_zs = match std::env::var("LMX_NOZS").as_deref() {
             Ok("0") => false,
             Ok(_) => true,
@@ -818,7 +810,7 @@ impl GpuModel {
             let mut iters = 1_000_000u32;
             let mut total = u32::MAX;
             let mut guard = Vec::new();
-            if !cfg!(windows) && !gm.g.relays() {
+            if !gm.g.relays() {
                 let probe = mail.0 + 400;
                 let calib = 20_000u32;
                 let p = Push::new().addr(probe).u32(u32::MAX).u32(calib).addr(probe + 8).u32(u32::MAX);
@@ -1006,28 +998,6 @@ impl GpuModel {
         for i in 0..self.state_bytes.len() {
             let (dst, n) = self.state_bytes[i];
             self.g.copy(self.snap_bufs[i], 0, dst, 0, n);
-        }
-        self.g.submit_wait()
-    }
-
-    pub fn leave_trail(&mut self) -> bool {
-        if self.trail_bufs.is_empty() {
-            return false;
-        }
-        self.g.barrier();
-        for i in 0..self.state_bytes.len() {
-            let (src, n) = self.state_bytes[i];
-            self.g.copy(src, 0, self.trail_bufs[i], 0, n);
-        }
-        self.g.barrier();
-        true
-    }
-
-    pub fn follow_trail(&mut self) -> Result<(), String> {
-        self.g.barrier();
-        for i in 0..self.state_bytes.len() {
-            let (dst, n) = self.state_bytes[i];
-            self.g.copy(self.trail_bufs[i], 0, dst, 0, n);
         }
         self.g.submit_wait()
     }
@@ -2067,7 +2037,7 @@ impl GpuModel {
             if !ready {
                 let Some(mut job) = later.pop_front() else {
                     spins = spins.wrapping_add(1);
-                    if spins % 4096 == 0 && idle.elapsed().as_secs_f64() > if cfg!(target_os = "macos") { 45.0 } else { 10.0 } {
+                    if spins % 4096 == 0 && idle.elapsed().as_secs_f64() > 10.0 {
                         return Err("the GPU stopped responding".into());
                     }
                     std::hint::spin_loop();
@@ -2316,16 +2286,10 @@ impl GpuModel {
         }
         let bytes: Vec<&[u8]> = picks.iter().map(|p| p.0).chain(ahead.iter().copied()).flat_map(|k| cpu.expert_bytes(k / ne, k % ne)).collect();
         crate::os::prefetch(&bytes);
-        if cfg!(target_os = "macos") {
-            let moves: Vec<(vk::Buffer, u64, Vec<&[u8]>)> = picks.iter().map(|&(key, slot)| (self.slots[slot].1, self.slots[slot].2, cpu.expert_bytes(key / ne, key % ne).to_vec())).collect();
-            self.g.stage_all(&moves)?;
-        }
         for &(key, slot) in &picks {
             let parts = cpu.expert_bytes(key / ne, key % ne);
             let (_, buf, off) = self.slots[slot];
-            if !cfg!(target_os = "macos") {
-                self.g.stage(buf, off, &parts)?;
-            }
+            self.g.stage(buf, off, &parts)?;
             self.owner[slot] = Some(key);
             self.set_slot(key, Some(slot));
         }
@@ -2451,19 +2415,6 @@ impl GpuModel {
         Ok(moves.len())
     }
 
-    fn route_all(&self, l: usize, n: usize, lv: &[f32]) -> Vec<(Vec<usize>, Vec<f32>)> {
-        let (ne, cpu) = (self.dm.ne, &self.cpu);
-        let here: Vec<bool> = (0..ne).map(|e| self.slot_of.contains_key(&(l * ne + e))).collect();
-        let out: Vec<Mutex<(Vec<usize>, Vec<f32>)>> = (0..n).map(|_| Mutex::default()).collect();
-        let (lam, prot) = (self.lam, self.prot);
-        crate::pool::get().run(n.div_ceil(8), |k| {
-            for t in k * 8..(k * 8 + 8).min(n) {
-                *out[t].lock().unwrap() = cpu.route_biased(l, &lv[t * ne..(t + 1) * ne], lam, prot, |e| here[e]);
-            }
-        });
-        out.into_iter().map(|m| m.into_inner().unwrap()).collect()
-    }
-
     fn moe_batch(&mut self, l: usize, n: usize, mv: &[f32], lv: &[f32]) -> Result<(), String> {
         if self.dense[l] {
             self.dense_out(n);
@@ -2473,12 +2424,8 @@ impl GpuModel {
         let ho = self.ho;
         let cpu = Arc::clone(&self.cpu);
         let mut by_e: Vec<Vec<(usize, f32)>> = vec![Vec::new(); dm.ne];
-        let mut ways = if cfg!(target_os = "macos") { self.route_all(l, n, lv) } else { Vec::new() };
         for t in 0..n {
-            let (idx, wts) = match ways.get_mut(t) {
-                Some(w) => std::mem::take(w),
-                None => cpu.route_biased(l, &lv[t * dm.ne..(t + 1) * dm.ne], self.lam, self.prot, |e| self.slot_of.contains_key(&(l * dm.ne + e))),
-            };
+            let (idx, wts) = cpu.route_biased(l, &lv[t * dm.ne..(t + 1) * dm.ne], self.lam, self.prot, |e| self.slot_of.contains_key(&(l * dm.ne + e)));
             for (k, &e) in idx.iter().enumerate() {
                 by_e[e].push((t, wts[k]));
                 self.counts[l * dm.ne + e] += 1.0;
@@ -3504,7 +3451,7 @@ impl GpuModel {
         }
         self.warm_stop.store(false, std::sync::atomic::Ordering::Relaxed);
         let total = crate::os::memory_status().map(|m| m.total).unwrap_or(0);
-        let reserve = if cfg!(target_os = "linux") { (total / 6).max(3 << 30) } else { (total / 4).max(4 << 30) };
+        let reserve = (total / 6).max(3 << 30);
         let next = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let workers = std::env::var("LMX_WARMT").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(1);
         let t0 = Instant::now();

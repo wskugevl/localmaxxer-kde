@@ -54,22 +54,20 @@ test('waylandOverlay detects KDE Wayland, suppresses glow, enables native drag',
   const wlEnv = { XDG_SESSION_TYPE: 'wayland', WAYLAND_DISPLAY: 'wayland-0' };
   const x11Env = { XDG_SESSION_TYPE: 'x11', DISPLAY: ':0' };
 
-  assert.equal(isWaylandSession(wlEnv, 'linux'), true);
-  assert.equal(isWaylandSession(x11Env, 'linux'), false);
-  assert.equal(isNativeWaylandOzone(wlEnv, ['app'], 'linux'), true);
-  assert.equal(isNativeWaylandOzone(wlEnv, ['app', '--ozone-platform=x11'], 'linux'), false);
-  assert.equal(isNativeWaylandOzone({ ...wlEnv, LMX_OZONE: 'x11' }, ['app'], 'linux'), false);
+  assert.equal(isWaylandSession(wlEnv), true);
+  assert.equal(isWaylandSession(x11Env), false);
+  assert.equal(isNativeWaylandOzone(wlEnv), true);
+  assert.equal(isNativeWaylandOzone(x11Env), false);
 
-  assert.equal(shouldShowFullscreenGlow(wlEnv, 'linux'), false);
-  assert.equal(shouldShowFullscreenGlow({ ...wlEnv, LMX_WAYLAND_GLOW: '1' }, 'linux'), true);
-  assert.equal(shouldShowFullscreenGlow(x11Env, 'linux'), true);
+  assert.equal(shouldShowFullscreenGlow(wlEnv), false);
+  assert.equal(shouldShowFullscreenGlow({ ...wlEnv, LMX_WAYLAND_GLOW: '1' }), true);
+  assert.equal(shouldShowFullscreenGlow(x11Env), true);
 
-  assert.equal(useNativeAppRegionDrag(wlEnv, ['app'], 'linux'), true);
-  const wlOpts = waylandOverlayWindowOpts({ w: 240, h: 88, focusable: true, clickThrough: false }, wlEnv, ['app'], 'linux');
+  assert.equal(useNativeAppRegionDrag(wlEnv), true);
+  const wlOpts = waylandOverlayWindowOpts({ w: 240, h: 88, focusable: true, clickThrough: false });
   assert.equal(wlOpts.type, undefined);
   assert.equal(wlOpts.transparent, true);
-  const xOpts = waylandOverlayWindowOpts({ w: 240, h: 88, focusable: true, clickThrough: false }, x11Env, ['app'], 'linux');
-  assert.equal(xOpts.type, 'toolbar');
+  assert.equal(wlOpts.alwaysOnTop, true);
 
   const switches = new Map();
   const fakeApp = {
@@ -79,7 +77,8 @@ test('waylandOverlay detects KDE Wayland, suppresses glow, enables native drag',
       appendSwitch: (k, v) => switches.set(k, v ?? ''),
     },
   };
-  assert.equal(configureWaylandSwitches(fakeApp, wlEnv, ['app'], 'linux'), true);
+  assert.equal(configureWaylandSwitches(fakeApp, wlEnv), true);
+  assert.equal(configureWaylandSwitches(fakeApp, x11Env), false);
   assert.equal(switches.get('ozone-platform-hint'), 'auto');
   assert.equal(switches.get('enable-transparent-visuals'), '');
   assert.ok(String(switches.get('enable-features')).includes('WaylandWindowDecorations'));

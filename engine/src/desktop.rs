@@ -1,15 +1,11 @@
 use crate::tokenizer::ToolCall;
 use crate::tools::ToolOut;
-#[cfg(windows)]
-use std::sync::atomic::AtomicU32;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 pub static STOP: AtomicBool = AtomicBool::new(false);
 static HOOKED: AtomicBool = AtomicBool::new(false);
-#[cfg(windows)]
-static HOOK_TID: AtomicU32 = AtomicU32::new(0);
 pub static SESSION: AtomicU64 = AtomicU64::new(0);
 static LAST: Mutex<Screen> = Mutex::new(Screen { items: Vec::new(), hidden: Vec::new(), next: 1, windows: Vec::new() });
 static LAST_TITLE: Mutex<String> = Mutex::new(String::new());
@@ -35,7 +31,6 @@ pub struct Item {
     pub rect: [i32; 4],
     pub focused: bool,
     pub password: bool,
-    #[cfg_attr(windows, allow(dead_code))]
     pub key: String,
 }
 
@@ -53,894 +48,10 @@ const RISKY: [&str; 26] = [
     "delete", "remove", "erase", "format", "uninstall", "send", "submit", "post", "publish", "purchase", "buy", "pay", "checkout", "order", "transfer", "sign out", "log out", "reset", "wipe", "empty recycle", "permanently", "shut down", "restart", "allow", "grant", "accept",
 ];
 
-#[cfg(windows)]
-mod sys {
-    use std::ffi::c_void;
-
-    #[repr(C)]
-    pub struct Guid(pub u32, pub u16, pub u16, pub [u8; 8]);
-    #[repr(C)]
-    #[derive(Default, Clone, Copy)]
-    pub struct Rect {
-        pub l: i32,
-        pub t: i32,
-        pub r: i32,
-        pub b: i32,
-    }
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    pub struct MouseInput {
-        pub dx: i32,
-        pub dy: i32,
-        pub data: u32,
-        pub flags: u32,
-        pub time: u32,
-        pub extra: usize,
-    }
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    pub struct KeyInput {
-        pub vk: u16,
-        pub scan: u16,
-        pub flags: u32,
-        pub time: u32,
-        pub extra: usize,
-    }
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    pub union InputU {
-        pub mi: MouseInput,
-        pub ki: KeyInput,
-    }
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    pub struct Input {
-        pub kind: u32,
-        pub u: InputU,
-    }
-    #[repr(C)]
-    pub struct Msg {
-        pub hwnd: isize,
-        pub message: u32,
-        pub wparam: usize,
-        pub lparam: isize,
-        pub time: u32,
-        pub pt: [i32; 2],
-        pub private: u32,
-    }
-    #[repr(C)]
-    pub struct KbdLL {
-        pub vk: u32,
-        pub scan: u32,
-        pub flags: u32,
-        pub time: u32,
-        pub extra: usize,
-    }
-
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    pub struct Variant {
-        pub vt: u16,
-        pub r: [u16; 3],
-        pub val: i64,
-        pub pad: i64,
-    }
-
-    #[link(name = "ole32")]
-    extern "system" {
-        pub fn CoInitializeEx(p: *mut c_void, f: u32) -> i32;
-        pub fn CoCreateInstance(c: *const Guid, o: *mut c_void, ctx: u32, i: *const Guid, out: *mut *mut c_void) -> i32;
-    }
-    #[link(name = "oleaut32")]
-    extern "system" {
-        pub fn SysStringLen(b: *const u16) -> u32;
-        pub fn SysFreeString(b: *const u16);
-    }
-    #[link(name = "user32")]
-    extern "system" {
-        pub fn GetForegroundWindow() -> isize;
-        pub fn GetWindow(h: isize, cmd: u32) -> isize;
-        pub fn GetWindowTextW(h: isize, s: *mut u16, n: i32) -> i32;
-        pub fn EnumWindows(cb: extern "system" fn(isize, isize) -> i32, lp: isize) -> i32;
-        pub fn IsWindowVisible(h: isize) -> i32;
-        pub fn IsIconic(h: isize) -> i32;
-        pub fn GetWindowLongW(h: isize, i: i32) -> i32;
-        pub fn GetWindowRect(h: isize, r: *mut Rect) -> i32;
-        pub fn SetForegroundWindow(h: isize) -> i32;
-        pub fn ShowWindow(h: isize, c: i32) -> i32;
-        pub fn BringWindowToTop(h: isize) -> i32;
-        pub fn SetCursorPos(x: i32, y: i32) -> i32;
-        pub fn SendInput(n: u32, i: *const Input, size: i32) -> u32;
-        pub fn GetSystemMetrics(i: i32) -> i32;
-        pub fn SetProcessDpiAwarenessContext(v: isize) -> i32;
-        pub fn SetWindowsHookExW(id: i32, f: extern "system" fn(i32, usize, isize) -> isize, hmod: isize, tid: u32) -> isize;
-        pub fn CallNextHookEx(h: isize, c: i32, w: usize, l: isize) -> isize;
-        pub fn GetMessageW(m: *mut Msg, h: isize, a: u32, b: u32) -> i32;
-        pub fn PeekMessageW(m: *mut Msg, h: isize, a: u32, b: u32, r: u32) -> i32;
-        pub fn PostThreadMessageW(tid: u32, msg: u32, w: usize, l: isize) -> i32;
-        pub fn UnhookWindowsHookEx(h: isize) -> i32;
-        pub fn MapVirtualKeyW(code: u32, t: u32) -> u32;
-        pub fn VkKeyScanW(c: u16) -> i16;
-        pub fn GetKeyState(vk: i32) -> i16;
-        pub fn GetWindowThreadProcessId(h: isize, pid: *mut u32) -> u32;
-        pub fn PostMessageW(h: isize, msg: u32, w: usize, l: isize) -> i32;
-        pub fn IsWindow(h: isize) -> i32;
-    }
-    #[repr(C)]
-    pub struct BmpHeader {
-        pub size: u32,
-        pub width: i32,
-        pub height: i32,
-        pub planes: u16,
-        pub bits: u16,
-        pub compression: u32,
-        pub size_image: u32,
-        pub xppm: i32,
-        pub yppm: i32,
-        pub used: u32,
-        pub important: u32,
-    }
-    #[repr(C)]
-    pub struct BmpInfo {
-        pub header: BmpHeader,
-        pub colors: [u32; 1],
-    }
-    #[repr(C)]
-    pub struct IconInfo {
-        pub icon: i32,
-        pub hot_x: u32,
-        pub hot_y: u32,
-        pub mask: isize,
-        pub color: isize,
-    }
-    #[link(name = "gdi32")]
-    extern "system" {
-        pub fn CreateDIBSection(hdc: isize, info: *const BmpInfo, usage: u32, bits: *mut *mut c_void, section: isize, offset: u32) -> isize;
-        pub fn CreateBitmap(w: i32, h: i32, planes: u32, bits: u32, data: *const c_void) -> isize;
-        pub fn DeleteObject(h: isize) -> i32;
-    }
-    #[link(name = "user32")]
-    extern "system" {
-        pub fn CreateIconIndirect(info: *const IconInfo) -> isize;
-        pub fn SetSystemCursor(cursor: isize, id: u32) -> i32;
-        pub fn CopyImage(h: isize, kind: u32, cx: i32, cy: i32, flags: u32) -> isize;
-        pub fn DestroyIcon(h: isize) -> i32;
-        pub fn SystemParametersInfoW(action: u32, param: u32, pv: *mut c_void, ini: u32) -> i32;
-    }
-    #[link(name = "shell32")]
-    extern "system" {
-        pub fn ShellExecuteW(h: isize, op: *const u16, file: *const u16, params: *const u16, dir: *const u16, show: i32) -> isize;
-    }
-    #[link(name = "kernel32")]
-    extern "system" {
-        pub fn GetModuleHandleW(n: *const u16) -> isize;
-        pub fn GetCurrentThreadId() -> u32;
-        pub fn QueryFullProcessImageNameW(h: *mut c_void, flags: u32, buf: *mut u16, len: *mut u32) -> i32;
-    }
-
-    pub const CLSID_CUIAUTOMATION: Guid = Guid(0xff48dba4, 0x60ef, 0x4201, [0xaa, 0x87, 0x54, 0x10, 0x3e, 0xef, 0x59, 0x4e]);
-    pub const IID_IUIAUTOMATION: Guid = Guid(0x30cbe57d, 0xd9d0, 0x452a, [0xab, 0x13, 0x7a, 0xc5, 0xac, 0x48, 0x25, 0xee]);
-    pub const CLSID_CUIAUTOMATION8: Guid = Guid(0xe22ad333, 0xb25f, 0x460c, [0x83, 0xd0, 0x05, 0x81, 0x10, 0x73, 0x95, 0xc9]);
-    pub const IID_IUIAUTOMATION2: Guid = Guid(0x34723aff, 0x0c9d, 0x49d0, [0x98, 0x96, 0x7a, 0xb5, 0x2d, 0xf8, 0xcd, 0x8a]);
-
-    pub unsafe fn slot(p: *mut c_void, i: usize) -> *const c_void {
-        *(*(p as *const *const *const c_void)).add(i)
-    }
-    pub unsafe fn release(p: *mut c_void) {
-        if !p.is_null() {
-            let f: extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(slot(p, 2));
-            f(p);
-        }
-    }
-    pub fn wide(s: &str) -> Vec<u16> {
-        s.encode_utf16().chain(std::iter::once(0)).collect()
-    }
-    pub unsafe fn bstr(b: *const u16) -> String {
-        if b.is_null() {
-            return String::new();
-        }
-        let n = SysStringLen(b) as usize;
-        let s = String::from_utf16_lossy(std::slice::from_raw_parts(b, n));
-        SysFreeString(b);
-        s
-    }
-}
-
-#[cfg(windows)]
-mod imp {
-    use super::sys::*;
-    use super::{Item, View, STOP};
-    use std::cell::Cell;
-
-    pub type Key = u16;
-
-    pub fn press(_: &Item) -> bool {
-        false
-    }
-
-    pub fn insert(_: &Item, _: &str) -> bool {
-        false
-    }
-
-    pub fn adapt_keys(spec: &str) -> String {
-        spec.to_string()
-    }
-    use std::ffi::c_void;
-    use std::sync::atomic::Ordering;
-
-    thread_local! {
-        static UIA: Cell<*mut c_void> = const { Cell::new(std::ptr::null_mut()) };
-    }
-
-    fn uia() -> Result<*mut c_void, String> {
-        UIA.with(|c| {
-            if !c.get().is_null() {
-                return Ok(c.get());
-            }
-            unsafe {
-                SetProcessDpiAwarenessContext(-4);
-                CoInitializeEx(std::ptr::null_mut(), 0);
-                let mut p: *mut c_void = std::ptr::null_mut();
-                if CoCreateInstance(&CLSID_CUIAUTOMATION8, std::ptr::null_mut(), 1, &IID_IUIAUTOMATION2, &mut p) >= 0 && !p.is_null() {
-                    let connect: extern "system" fn(*mut c_void, u32) -> i32 = std::mem::transmute(slot(p, 61));
-                    let finish: extern "system" fn(*mut c_void, u32) -> i32 = std::mem::transmute(slot(p, 63));
-                    connect(p, 1500);
-                    finish(p, 4000);
-                    c.set(p);
-                    return Ok(p);
-                }
-                p = std::ptr::null_mut();
-                let hr = CoCreateInstance(&CLSID_CUIAUTOMATION, std::ptr::null_mut(), 1, &IID_IUIAUTOMATION, &mut p);
-                if hr < 0 || p.is_null() {
-                    return Err(format!("UI Automation is not available (0x{:08x})", hr as u32));
-                }
-                c.set(p);
-                Ok(p)
-            }
-        })
-    }
-
-    fn role_of(ct: i32) -> Option<&'static str> {
-        Some(match ct {
-            50000 => "button",
-            50002 => "checkbox",
-            50003 => "combobox",
-            50004 => "field",
-            50005 => "link",
-            50006 => "image",
-            50007 => "item",
-            50011 => "menuitem",
-            50013 => "radio",
-            50015 => "slider",
-            50016 => "spinner",
-            50019 => "tab",
-            50020 => "text",
-            50024 => "treeitem",
-            50025 => "custom",
-            50026 => "group",
-            50029 => "cell",
-            50030 => "document",
-            50031 => "splitbutton",
-            50035 => "header",
-            50033 => "pane",
-            _ => return None,
-        })
-    }
-
-    pub fn window_text(h: isize) -> String {
-        let mut buf = [0u16; 512];
-        let n = unsafe { GetWindowTextW(h, buf.as_mut_ptr(), 512) };
-        String::from_utf16_lossy(&buf[..n.max(0) as usize])
-    }
-
-    extern "system" fn collect(h: isize, lp: isize) -> i32 {
-        unsafe {
-            let out = &mut *(lp as *mut Vec<(isize, String)>);
-            if IsWindowVisible(h) == 0 || GetWindowLongW(h, -20) & (0x80 | 0x0800_0000) != 0 {
-                return 1;
-            }
-            let t = window_text(h);
-            if t.trim().is_empty() || t == "Program Manager" {
-                return 1;
-            }
-            let mut r = Rect::default();
-            GetWindowRect(h, &mut r);
-            if r.r - r.l < 40 || r.b - r.t < 30 {
-                return 1;
-            }
-            out.push((h, t));
-        }
-        1
-    }
-
-    pub fn windows() -> Vec<(isize, String)> {
-        let mut v: Vec<(isize, String)> = Vec::new();
-        unsafe {
-            EnumWindows(collect, &mut v as *mut _ as isize);
-        }
-        v
-    }
-
-    pub fn real_foreground() -> isize {
-        unsafe {
-            let fg = GetForegroundWindow();
-            if fg == 0 || GetWindowLongW(fg, -20) & (0x80 | 0x0800_0000) == 0 {
-                return fg;
-            }
-            let mut h = GetWindow(fg, 2);
-            let mut n = 0;
-            while h != 0 && n < 400 {
-                n += 1;
-                if IsWindowVisible(h) != 0 && IsIconic(h) == 0 && GetWindowLongW(h, -20) & (0x80 | 0x0800_0000) == 0 && !window_text(h).trim().is_empty() {
-                    chord(&[0xE8]);
-                    SetForegroundWindow(h);
-                    std::thread::sleep(std::time::Duration::from_millis(150));
-                    return h;
-                }
-                h = GetWindow(h, 2);
-            }
-            fg
-        }
-    }
-
-    pub fn observe() -> Result<View, String> {
-        let u = uia()?;
-        unsafe {
-            let fg = real_foreground();
-            let title = window_text(fg);
-            let mut wr = Rect::default();
-            GetWindowRect(fg, &mut wr);
-            let sw = GetSystemMetrics(78);
-            let sh = GetSystemMetrics(79);
-            let sx = GetSystemMetrics(76);
-            let sy = GetSystemMetrics(77);
-            let wins: Vec<String> = windows().into_iter().filter(|w| w.0 != fg && w.1 != "LocalMaxxer").map(|w| w.1).take(12).collect();
-            let mut items: Vec<Item> = Vec::new();
-            if fg != 0 {
-                let from_handle: extern "system" fn(*mut c_void, isize, *mut *mut c_void) -> i32 = std::mem::transmute(slot(u, 6));
-                let control_cond: extern "system" fn(*mut c_void, *mut *mut c_void) -> i32 = std::mem::transmute(slot(u, 18));
-                let make_cache: extern "system" fn(*mut c_void, *mut *mut c_void) -> i32 = std::mem::transmute(slot(u, 20));
-                let prop_cond: extern "system" fn(*mut c_void, i32, Variant, *mut *mut c_void) -> i32 = std::mem::transmute(slot(u, 23));
-                let and_cond: extern "system" fn(*mut c_void, *mut c_void, *mut c_void, *mut *mut c_void) -> i32 = std::mem::transmute(slot(u, 25));
-                let mut el: *mut c_void = std::ptr::null_mut();
-                let mut cache: *mut c_void = std::ptr::null_mut();
-                make_cache(u, &mut cache);
-                if !cache.is_null() && from_handle(u, fg, &mut el) >= 0 && !el.is_null() {
-                    let add: extern "system" fn(*mut c_void, i32) -> i32 = std::mem::transmute(slot(cache, 3));
-                    for p in [30001, 30003, 30005, 30008, 30019, 30022] {
-                        add(cache, p);
-                    }
-                    let (mut ctl, mut on, mut cond): (*mut c_void, *mut c_void, *mut c_void) = (std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut());
-                    control_cond(u, &mut ctl);
-                    prop_cond(u, 30022, Variant { vt: 11, r: [0; 3], val: 0, pad: 0 }, &mut on);
-                    if !ctl.is_null() && !on.is_null() {
-                        and_cond(u, ctl, on, &mut cond);
-                    }
-                    release(on);
-                    release(ctl);
-                    let find_all: extern "system" fn(*mut c_void, i32, *mut c_void, *mut c_void, *mut *mut c_void) -> i32 = std::mem::transmute(slot(el, 8));
-                    let mut arr: *mut c_void = std::ptr::null_mut();
-                    if !cond.is_null() && find_all(el, 4, cond, cache, &mut arr) >= 0 && !arr.is_null() {
-                        let len_f: extern "system" fn(*mut c_void, *mut i32) -> i32 = std::mem::transmute(slot(arr, 3));
-                        let get_f: extern "system" fn(*mut c_void, i32, *mut *mut c_void) -> i32 = std::mem::transmute(slot(arr, 4));
-                        let mut n = 0i32;
-                        len_f(arr, &mut n);
-                        for i in 0..n.min(2500) {
-                            if STOP.load(Ordering::Relaxed) {
-                                break;
-                            }
-                            let mut e: *mut c_void = std::ptr::null_mut();
-                            if get_f(arr, i, &mut e) < 0 || e.is_null() {
-                                continue;
-                            }
-                            let ct_f: extern "system" fn(*mut c_void, *mut i32) -> i32 = std::mem::transmute(slot(e, 53));
-                            let mut ct = 0i32;
-                            ct_f(e, &mut ct);
-                            if let Some(role) = role_of(ct) {
-                                let off_f: extern "system" fn(*mut c_void, *mut i32) -> i32 = std::mem::transmute(slot(e, 70));
-                                let rect_f: extern "system" fn(*mut c_void, *mut Rect) -> i32 = std::mem::transmute(slot(e, 75));
-                                let mut off = 0i32;
-                                off_f(e, &mut off);
-                                let mut r = Rect::default();
-                                rect_f(e, &mut r);
-                                let (w, h) = (r.r - r.l, r.b - r.t);
-                                if off == 0 && w > 2 && h > 2 {
-                                    let name_f: extern "system" fn(*mut c_void, *mut *const u16) -> i32 = std::mem::transmute(slot(e, 55));
-                                    let mut b: *const u16 = std::ptr::null();
-                                    name_f(e, &mut b);
-                                    let name = bstr(b).replace(['\n', '\r'], " ").trim().to_string();
-                                    let win_area = ((wr.r - wr.l) * (wr.b - wr.t)).max(1);
-                                    let big = w * h * 10 >= win_area && [r.l, r.t, r.r, r.b] != [wr.l, wr.t, wr.r, wr.b];
-                                    let mut keep = match role {
-                                        "text" => !name.is_empty() && name.chars().count() <= 80,
-                                        "image" | "custom" | "pane" => (!name.is_empty() && name.chars().count() <= 80 && (role != "pane" || w * h > 40_000)) || big,
-                                        "group" => big,
-                                        _ => true,
-                                    };
-                                    let center = ((r.l + r.r) / 2, (r.t + r.b) / 2);
-                                    if keep && items.iter().any(|o| o.rect == [r.l, r.t, r.r, r.b] && matches!(role, "pane" | "group" | "custom" | "image")) {
-                                        keep = false;
-                                    }
-                                    if keep {
-                                        let back = items.len().saturating_sub(3);
-                                        if let Some(j) = (back..items.len()).find(|&j| items[j].name == name && ((items[j].rect[0] + items[j].rect[2]) / 2 - center.0).abs() <= 3 && ((items[j].rect[1] + items[j].rect[3]) / 2 - center.1).abs() <= 3) {
-                                            if items[j].role == "item" || items[j].role == "text" || items[j].role == "pane" || items[j].role == "group" || items[j].role == "custom" {
-                                                items.remove(j);
-                                            } else {
-                                                keep = false;
-                                            }
-                                        }
-                                    }
-                                    if keep {
-                                        let foc_f: extern "system" fn(*mut c_void, *mut i32) -> i32 = std::mem::transmute(slot(e, 58));
-                                        let pw_f: extern "system" fn(*mut c_void, *mut i32) -> i32 = std::mem::transmute(slot(e, 67));
-                                        let (mut f, mut pw) = (0i32, 0i32);
-                                        foc_f(e, &mut f);
-                                        pw_f(e, &mut pw);
-                                        items.push(Item { role, name, rect: [r.l, r.t, r.r, r.b], focused: f != 0, password: pw != 0, key: String::new() });
-                                    }
-                                }
-                            }
-                            release(e);
-                        }
-                        release(arr);
-                    }
-                    release(cond);
-                }
-                release(el);
-                release(cache);
-            }
-            Ok(View { title, items, windows: wins, screen: (sw, sh), origin: (sx, sy), window: [wr.l, wr.t, wr.r, wr.b], note: String::new() })
-        }
-    }
-
-    fn send(inputs: &[Input]) {
-        unsafe {
-            SendInput(inputs.len() as u32, inputs.as_ptr(), std::mem::size_of::<Input>() as i32);
-        }
-    }
-
-    fn mouse(flags: u32, data: i32) -> Input {
-        Input { kind: 0, u: InputU { mi: MouseInput { dx: 0, dy: 0, data: data as u32, flags, time: 0, extra: 0x4c4d584d } } }
-    }
-
-    fn key_input(vk: u16, up: bool) -> Input {
-        let ext = matches!(vk, 0x21..=0x28 | 0x2D | 0x2E | 0x5B | 0x5C | 0x6F | 0x90 | 0xA3 | 0xA5);
-        let scan = unsafe { MapVirtualKeyW(vk as u32, 0) } as u16;
-        Input { kind: 1, u: InputU { ki: KeyInput { vk, scan, flags: if up { 2 } else { 0 } | if ext { 1 } else { 0 }, time: 0, extra: 0x4c4d584d } } }
-    }
-
-    pub fn move_to(x: i32, y: i32) {
-        unsafe {
-            let (vx, vy, vw, vh) = (GetSystemMetrics(76), GetSystemMetrics(77), GetSystemMetrics(78).max(2), GetSystemMetrics(79).max(2));
-            let nx = (((x - vx) as i64 * 65535) / (vw - 1) as i64) as i32;
-            let ny = (((y - vy) as i64 * 65535) / (vh - 1) as i64) as i32;
-            let mut m = mouse(0x0001 | 0x8000 | 0x4000, 0);
-            m.u.mi.dx = nx;
-            m.u.mi.dy = ny;
-            send(&[m]);
-            SetCursorPos(x, y);
-        }
-    }
-
-    fn glide(a: (i32, i32), b: (i32, i32), steps: i32, ms: u64) {
-        for s in 1..=steps {
-            let k = s as f32 / steps as f32;
-            move_to(a.0 + ((b.0 - a.0) as f32 * k) as i32, a.1 + ((b.1 - a.1) as f32 * k) as i32);
-            std::thread::sleep(std::time::Duration::from_millis(ms));
-        }
-    }
-
-    pub fn click(x: i32, y: i32, button: &str, count: u32) {
-        move_to(x - 4, y - 3);
-        std::thread::sleep(std::time::Duration::from_millis(25));
-        glide((x - 4, y - 3), (x, y), 2, 15);
-        std::thread::sleep(std::time::Duration::from_millis(50));
-        let (d, u) = if button == "right" { (0x0008, 0x0010) } else if button == "middle" { (0x0020, 0x0040) } else { (0x0002, 0x0004) };
-        for i in 0..count.max(1) {
-            send(&[mouse(d, 0), mouse(u, 0)]);
-            if i + 1 < count {
-                std::thread::sleep(std::time::Duration::from_millis(60));
-            }
-        }
-    }
-
-    pub fn drag(a: (i32, i32), b: (i32, i32)) {
-        move_to(a.0 - 6, a.1 - 6);
-        std::thread::sleep(std::time::Duration::from_millis(30));
-        glide((a.0 - 6, a.1 - 6), a, 3, 15);
-        std::thread::sleep(std::time::Duration::from_millis(60));
-        send(&[mouse(0x0002, 0)]);
-        std::thread::sleep(std::time::Duration::from_millis(60));
-        let dist = (((b.0 - a.0).pow(2) + (b.1 - a.1).pow(2)) as f32).sqrt();
-        glide(a, b, ((dist / 12.0) as i32).clamp(10, 80), 10);
-        std::thread::sleep(std::time::Duration::from_millis(60));
-        send(&[mouse(0x0004, 0)]);
-    }
-
-    pub fn wheel(x: i32, y: i32, amount: i32) {
-        move_to(x, y);
-        std::thread::sleep(std::time::Duration::from_millis(30));
-        send(&[mouse(0x0800, -amount * 120)]);
-    }
-
-    pub fn type_text(s: &str) {
-        let pause = |ms: u64| std::thread::sleep(std::time::Duration::from_millis(ms));
-        let tap = |seq: &[Input], gap: u64| {
-            for i in seq {
-                send(std::slice::from_ref(i));
-                pause(gap);
-            }
-        };
-        for ch in s.chars() {
-            if STOP.load(Ordering::Relaxed) {
-                return;
-            }
-            if ch == '\r' {
-                continue;
-            }
-            if ch == '\n' || ch == '\t' {
-                let vk = if ch == '\n' { 0x0D } else { 0x09 };
-                tap(&[key_input(vk, false), key_input(vk, true)], 6);
-                pause(8);
-                continue;
-            }
-            let mapped = if (' '..='~').contains(&ch) { unsafe { VkKeyScanW(ch as u16) } } else { -1 };
-            let mods = if mapped == -1 { 0xff } else { (mapped >> 8) & 0xff };
-            if mods & !1 == 0 {
-                let vk = (mapped & 0xff) as u16;
-                let caps = unsafe { GetKeyState(0x14) } & 1 != 0 && ch.is_alphabetic();
-                let shift = (mods & 1 != 0) != caps;
-                let mut seq = Vec::with_capacity(4);
-                if shift {
-                    seq.push(key_input(0x10, false));
-                }
-                seq.push(key_input(vk, false));
-                seq.push(key_input(vk, true));
-                if shift {
-                    seq.push(key_input(0x10, true));
-                }
-                tap(&seq, 6);
-                pause(8);
-            } else {
-                let mut u = [0u16; 2];
-                let mut seq = Vec::new();
-                for unit in ch.encode_utf16(&mut u).iter() {
-                    seq.push(Input { kind: 1, u: InputU { ki: KeyInput { vk: 0, scan: *unit, flags: 4, time: 0, extra: 0x4c4d584d } } });
-                    seq.push(Input { kind: 1, u: InputU { ki: KeyInput { vk: 0, scan: *unit, flags: 4 | 2, time: 0, extra: 0x4c4d584d } } });
-                }
-                tap(&seq, 10);
-                pause(30);
-            }
-        }
-    }
-    pub fn vk_of(name: &str) -> Option<u16> {
-        let n = name.trim().to_ascii_lowercase();
-        Some(match n.as_str() {
-            "ctrl" | "control" => 0x11,
-            "alt" => 0x12,
-            "shift" => 0x10,
-            "win" | "windows" | "super" | "meta" | "cmd" => 0x5B,
-            "enter" | "return" => 0x0D,
-            "esc" | "escape" => 0x1B,
-            "tab" => 0x09,
-            "space" => 0x20,
-            "backspace" => 0x08,
-            "delete" | "del" => 0x2E,
-            "insert" => 0x2D,
-            "home" => 0x24,
-            "end" => 0x23,
-            "pageup" | "pgup" => 0x21,
-            "pagedown" | "pgdn" => 0x22,
-            "up" => 0x26,
-            "down" => 0x28,
-            "left" => 0x25,
-            "right" => 0x27,
-            "plus" => 0xBB,
-            "minus" => 0xBD,
-            _ => {
-                if let Some(f) = n.strip_prefix('f').and_then(|d| d.parse::<u16>().ok()) {
-                    if (1..=24).contains(&f) {
-                        return Some(0x6F + f);
-                    }
-                }
-                let mut cs = n.chars();
-                let c = cs.next()?;
-                if cs.next().is_some() {
-                    return None;
-                }
-                if c.is_ascii_alphanumeric() {
-                    c.to_ascii_uppercase() as u16
-                } else {
-                    let r = unsafe { VkKeyScanW(c as u16) };
-                    if r == -1 {
-                        return None;
-                    }
-                    (r & 0xff) as u16
-                }
-            }
-        })
-    }
-
-    pub fn chord(keys: &[u16]) {
-        let mut v: Vec<Input> = keys.iter().map(|k| key_input(*k, false)).collect();
-        v.extend(keys.iter().rev().map(|k| key_input(*k, true)));
-        send(&v);
-    }
-
-    pub fn open(target: &str) -> Result<(), String> {
-        let op = wide("open");
-        let file = wide(target);
-        let r = unsafe { ShellExecuteW(0, op.as_ptr(), file.as_ptr(), std::ptr::null(), std::ptr::null(), 1) };
-        if r <= 32 {
-            return Err(format!("Windows could not open {target}"));
-        }
-        Ok(())
-    }
-
-    pub fn front() -> (isize, String) {
-        let h = unsafe { GetForegroundWindow() };
-        (h, window_text(h))
-    }
-
-    pub fn front_center() -> Option<(i32, i32)> {
-        let h = unsafe { GetForegroundWindow() };
-        let mut r = Rect::default();
-        if h == 0 || unsafe { GetWindowRect(h, &mut r) } == 0 || r.r - r.l < 40 {
-            return None;
-        }
-        Some(((r.l + r.r) / 2, (r.t + r.b) / 2))
-    }
-
-    pub fn raise(h: isize) {
-        unsafe {
-            if IsIconic(h) != 0 {
-                ShowWindow(h, 9);
-            }
-            chord(&[0xE8]);
-            SetForegroundWindow(h);
-            BringWindowToTop(h);
-        }
-    }
-    pub fn focus(title: &str) -> Result<String, String> {
-        let w = find_window(title)?;
-        raise(w.0);
-        Ok(w.1)
-    }
-
-    fn program(h: isize) -> String {
-        unsafe {
-            let mut pid = 0u32;
-            GetWindowThreadProcessId(h, &mut pid);
-            let p = crate::os::OpenProcess(0x1000, 0, pid);
-            if p.is_null() {
-                return String::new();
-            }
-            let mut buf = [0u16; 1024];
-            let mut n = 1024u32;
-            let ok = QueryFullProcessImageNameW(p, 0, buf.as_mut_ptr(), &mut n);
-            crate::os::CloseHandle(p);
-            let path = if ok == 0 { String::new() } else { String::from_utf16_lossy(&buf[..n as usize]) };
-            path.rsplit('\\').next().unwrap_or("").to_lowercase().trim_end_matches(".exe").to_string()
-        }
-    }
-
-    fn find_window(title: &str) -> Result<(isize, String), String> {
-        let want = title.trim().trim_matches('"').to_lowercase();
-        let all: Vec<(isize, String)> = windows().into_iter().filter(|w| w.1 != "LocalMaxxer").collect();
-        let tight = |t: &str| t.chars().filter(|c| c.is_alphanumeric()).collect::<String>().to_lowercase();
-        let short = tight(&want);
-        if short.is_empty() {
-            return Err("say which window, by part of its title".into());
-        }
-        let hit = all.iter().find(|w| w.1.to_lowercase() == want).or_else(|| all.iter().find(|w| w.1.to_lowercase().contains(&want))).or_else(|| all.iter().find(|w| tight(&w.1).contains(&short))).or_else(|| all.iter().find(|w| { let p = tight(&program(w.0)); p.len() > 2 && (p.contains(&short) || short.contains(&p)) }));
-        hit.cloned().ok_or_else(|| format!("no open window matches \"{title}\""))
-    }
-
-    pub fn close(title: &str) -> Result<(String, bool), String> {
-        let (h, name) = if title.is_empty() { front() } else { find_window(title)? };
-        if h == 0 || name.trim().is_empty() || name == "LocalMaxxer" {
-            return Err("say which window to close, by part of its title".into());
-        }
-        raise(h);
-        unsafe { PostMessageW(h, 0x10, 0, 0) };
-        for _ in 0..50 {
-            std::thread::sleep(std::time::Duration::from_millis(50));
-            if unsafe { IsWindow(h) == 0 || IsWindowVisible(h) == 0 } || !windows().iter().any(|w| w.0 == h) {
-                return Ok((name, true));
-            }
-            if STOP.load(Ordering::Relaxed) {
-                break;
-            }
-        }
-        Ok((name, false))
-    }
-
-    extern "system" fn hook(code: i32, w: usize, l: isize) -> isize {
-        unsafe {
-            if code >= 0 && (w == 0x100 || w == 0x104) {
-                let k = &*(l as *const KbdLL);
-                if k.vk == 0x1B && k.flags & 0x10 == 0 {
-                    STOP.store(true, Ordering::SeqCst);
-                }
-            }
-            CallNextHookEx(0, code, w, l)
-        }
-    }
-
-    fn arrow_pixels(n: usize) -> (Vec<u32>, u32, u32) {
-        let pts = [(5.74f32, 5.74f32), (11.05, 18.26), (12.48, 12.48), (18.26, 13.9)];
-        let nf = n as f32;
-        let k = nf * 0.74 / 12.6;
-        let (tx, ty) = (2.0f32, 2.0f32);
-        let p: Vec<(f32, f32)> = pts.iter().map(|&(x, y)| ((x - 5.74) * k + tx, (y - 5.74) * k + ty)).collect();
-        let edge = (nf / 32.0).max(1.0) * 1.35;
-        let inside = |x: f32, y: f32| {
-            let mut c = false;
-            let mut j = p.len() - 1;
-            for i in 0..p.len() {
-                let (xi, yi) = p[i];
-                let (xj, yj) = p[j];
-                if (yi > y) != (yj > y) && x < (xj - xi) * (y - yi) / (yj - yi) + xi {
-                    c = !c;
-                }
-                j = i;
-            }
-            c
-        };
-        let dist = |x: f32, y: f32| {
-            let mut best = f32::MAX;
-            for i in 0..p.len() {
-                let (ax, ay) = p[i];
-                let (bx, by) = p[(i + 1) % p.len()];
-                let (dx, dy) = (bx - ax, by - ay);
-                let t = (((x - ax) * dx + (y - ay) * dy) / (dx * dx + dy * dy)).clamp(0.0, 1.0);
-                let (cx, cy) = (ax + t * dx - x, ay + t * dy - y);
-                best = best.min((cx * cx + cy * cy).sqrt());
-            }
-            best
-        };
-        let mut out = vec![0u32; n * n];
-        for py in 0..n {
-            for px in 0..n {
-                let (mut black, mut white) = (0u32, 0u32);
-                for sy in 0..4 {
-                    for sx in 0..4 {
-                        let x = px as f32 + (sx as f32 + 0.5) / 4.0;
-                        let y = py as f32 + (sy as f32 + 0.5) / 4.0;
-                        if inside(x, y) {
-                            black += 1;
-                        } else if dist(x, y) <= edge {
-                            white += 1;
-                        }
-                    }
-                }
-                let cov = black + white;
-                if cov > 0 {
-                    let a = cov * 255 / 16;
-                    let v = white * 235 / cov;
-                    out[py * n + px] = (a << 24) | (v << 16) | (v << 8) | v;
-                }
-            }
-        }
-        (out, tx.round() as u32, ty.round() as u32)
-    }
-
-    pub fn ai_cursor(on: bool) {
-        unsafe {
-            if !on {
-                SystemParametersInfoW(0x57, 0, std::ptr::null_mut(), 0);
-                return;
-            }
-            let n = GetSystemMetrics(13).clamp(32, 128) as usize;
-            let (px, hx, hy) = arrow_pixels(n);
-            let info = BmpInfo { header: BmpHeader { size: std::mem::size_of::<BmpHeader>() as u32, width: n as i32, height: -(n as i32), planes: 1, bits: 32, compression: 0, size_image: 0, xppm: 0, yppm: 0, used: 0, important: 0 }, colors: [0] };
-            let mut bits: *mut c_void = std::ptr::null_mut();
-            let color = CreateDIBSection(0, &info, 0, &mut bits, 0, 0);
-            if color == 0 || bits.is_null() {
-                return;
-            }
-            std::ptr::copy_nonoverlapping(px.as_ptr(), bits as *mut u32, n * n);
-            let zeros = vec![0u8; n * n / 8 + 8];
-            let mask = CreateBitmap(n as i32, n as i32, 1, 1, zeros.as_ptr() as *const c_void);
-            let base = CreateIconIndirect(&IconInfo { icon: 0, hot_x: hx.min(n as u32 - 1), hot_y: hy.min(n as u32 - 1), mask, color });
-            DeleteObject(color);
-            DeleteObject(mask);
-            if base == 0 {
-                return;
-            }
-            for id in [32512u32, 32513, 32514, 32515, 32516, 32642, 32643, 32644, 32645, 32646, 32648, 32649, 32650, 32651] {
-                let c = CopyImage(base, 2, 0, 0, 0);
-                if c != 0 && SetSystemCursor(c, id) == 0 {
-                    DestroyIcon(c);
-                }
-            }
-            DestroyIcon(base);
-        }
-    }
-
-    pub fn start_hook() {
-        std::thread::spawn(|| unsafe {
-            let mut m = Msg { hwnd: 0, message: 0, wparam: 0, lparam: 0, time: 0, pt: [0, 0], private: 0 };
-            PeekMessageW(&mut m, 0, 0, 0, 0);
-            super::HOOK_TID.store(GetCurrentThreadId(), Ordering::SeqCst);
-            let mut h: isize = 0;
-            while GetMessageW(&mut m, 0, 0, 0) > 0 {
-                if m.hwnd == 0 && m.message == 0x8001 && h == 0 {
-                    h = SetWindowsHookExW(13, hook, GetModuleHandleW(std::ptr::null()), 0);
-                } else if m.hwnd == 0 && m.message == 0x8002 && h != 0 {
-                    UnhookWindowsHookEx(h);
-                    h = 0;
-                }
-            }
-        });
-    }
-
-    pub fn post_hook(on: bool) {
-        let mut tid = super::HOOK_TID.load(Ordering::SeqCst);
-        let t0 = std::time::Instant::now();
-        while tid == 0 && t0.elapsed() < std::time::Duration::from_millis(800) {
-            std::thread::sleep(std::time::Duration::from_millis(5));
-            tid = super::HOOK_TID.load(Ordering::SeqCst);
-        }
-        if tid != 0 {
-            unsafe {
-                PostThreadMessageW(tid, if on { 0x8001 } else { 0x8002 }, 0, 0);
-            }
-        }
-    }
-}
-
-#[cfg(target_os = "linux")]
 #[path = "desktop_linux.rs"]
 mod imp;
 
-#[cfg(target_os = "macos")]
-#[path = "desktop_mac.rs"]
-mod imp;
 
-#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
-mod imp {
-    use super::{Item, View};
-    pub type Key = u32;
-    const NO: &str = "PC Maxxer works on Windows, Linux and macOS.";
-    pub fn observe() -> Result<View, String> {
-        Err(NO.into())
-    }
-    pub fn press(_: &Item) -> bool {
-        false
-    }
-    pub fn insert(_: &Item, _: &str) -> bool {
-        false
-    }
-    pub fn adapt_keys(s: &str) -> String {
-        s.to_string()
-    }
-    pub fn move_to(_: i32, _: i32) {}
-    pub fn click(_: i32, _: i32, _: &str, _: u32) {}
-    pub fn drag(_: (i32, i32), _: (i32, i32)) {}
-    pub fn wheel(_: i32, _: i32, _: i32) {}
-    pub fn type_text(_: &str) {}
-    pub fn vk_of(_: &str) -> Option<Key> {
-        None
-    }
-    pub fn chord(_: &[Key]) {}
-    pub fn open(_: &str) -> Result<(), String> {
-        Err(NO.into())
-    }
-    pub fn focus(_: &str) -> Result<String, String> {
-        Err(NO.into())
-    }
-    pub fn close(_: &str) -> Result<(String, bool), String> {
-        Err(NO.into())
-    }
-    pub fn start_hook() {}
-    pub fn post_hook(_: bool) {}
-    pub fn ai_cursor(_: bool) {}
-    pub fn real_foreground() -> isize {
-        0
-    }
-}
 pub fn arm() -> u64 {
     let s = SESSION.fetch_add(1, Ordering::SeqCst) + 1;
     STOP.store(false, Ordering::SeqCst);
@@ -1325,42 +436,29 @@ fn target(c: &ToolCall, id_key: &str, x_key: &str, y_key: &str) -> Result<((i32,
 fn risky_name(s: &str) -> Option<&'static str> {
     let words: Vec<String> = s.to_lowercase().split(|ch: char| !ch.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_string).collect();
     let line = format!(" {} ", words.join(" "));
-    let mac: &[&str] = if cfg!(target_os = "macos") { &["trash", "bin", "don t save", "discard", "quit", "log out", "shut down", "turn off"] } else { &[] };
-    RISKY.iter().chain(mac).find(|w| line.contains(&format!(" {w} "))).copied()
+    RISKY.iter().find(|w| line.contains(&format!(" {w} "))).copied()
 }
 
-#[cfg(target_os = "linux")]
 pub fn focused_item() -> Option<Item> {
     focused()
 }
 
-#[cfg(target_os = "linux")]
 pub fn text_target() -> Option<Item> {
     let last = LAST.lock().unwrap_or_else(|e| e.into_inner());
     let edits: Vec<&Item> = last.items.iter().map(|(_, i)| i).filter(|i| matches!(i.role, "field" | "document") && !i.password).collect();
     edits.iter().find(|i| i.focused).or(if edits.len() == 1 { edits.first() } else { None }).map(|i| (*i).clone())
 }
 
-#[cfg(target_os = "linux")]
 pub fn in_terminal_pub() -> bool {
     in_terminal()
 }
 
 pub fn kde_doctor() -> String {
-    #[cfg(target_os = "linux")]
-    return imp::kde_doctor();
-    #[cfg(not(target_os = "linux"))]
-    "KDE Wayland diagnostics are only available on Linux.".to_string()
+    imp::kde_doctor()
 }
 
 pub fn capture_screen(max_width: u32) -> Result<(i32, i32, String, String, String), String> {
-    #[cfg(target_os = "linux")]
-    return imp::capture_screen(max_width);
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = max_width;
-        Err("Screen capture is only implemented for Linux KDE Wayland.".into())
-    }
+    imp::capture_screen(max_width)
 }
 
 fn focused() -> Option<Item> {
@@ -1369,18 +467,10 @@ fn focused() -> Option<Item> {
 
 fn in_terminal() -> bool {
     let t = LAST_TITLE.lock().unwrap_or_else(|e| e.into_inner()).to_lowercase();
-    if cfg!(target_os = "macos") && [" - warp", " - ghostty", " - hyper"].iter().any(|w| t.ends_with(w)) {
-        return true;
-    }
-    ["powershell", "command prompt", "cmd.exe", "terminal", "bash", "wsl", "git bash", "admin:", "konsole", "xterm", "zsh", "iterm", "alacritty", "kitty"].iter().any(|w| t.contains(w))
+    ["terminal", "bash", "konsole", "xterm", "zsh", "alacritty", "kitty"].iter().any(|w| t.contains(w))
 }
 
 fn front() -> (isize, String) {
-    #[cfg(windows)]
-    return imp::front();
-    #[cfg(target_os = "macos")]
-    return (0, imp::front_title());
-    #[cfg(not(any(windows, target_os = "macos")))]
     (0, imp::observe().map(|v| v.title).unwrap_or_default())
 }
 
@@ -1436,139 +526,21 @@ fn site_of(what: &str) -> Option<String> {
     Some(format!("https://{t}"))
 }
 
-#[cfg(windows)]
 fn all_windows() -> Vec<(isize, String)> {
     imp::windows()
 }
 
-#[cfg(windows)]
-fn raise_new(before: &[(isize, String)]) -> bool {
-    match imp::windows().into_iter().find(|w| w.1 != "LocalMaxxer" && !before.contains(w)) {
-        Some(w) => {
-            imp::raise(w.0);
-            std::thread::sleep(Duration::from_millis(200));
-            true
-        }
-        None => false,
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn all_windows() -> Vec<(isize, String)> {
-    imp::windows()
-}
-
-#[cfg(target_os = "linux")]
 fn raise_new(before: &[(isize, String)]) -> bool {
     imp::adopt_new(before)
-}
-
-#[cfg(not(any(windows, target_os = "linux")))]
-fn all_windows() -> Vec<(isize, String)> {
-    Vec::new()
-}
-
-#[cfg(not(any(windows, target_os = "linux")))]
-fn raise_new(_: &[(isize, String)]) -> bool {
-    false
-}
-
-fn alias_app(l: &str) -> Option<&'static str> {
-    Some(match l {
-        "calculator" | "calc" | "windows calculator" => "calc",
-        "paint" | "ms paint" | "microsoft paint" | "mspaint" => "mspaint",
-        "notepad" | "windows notepad" => "notepad",
-        "file explorer" | "explorer" | "files" | "this pc" | "windows explorer" => "explorer",
-        "settings" | "windows settings" => "ms-settings:",
-        "photos" | "microsoft photos" => "ms-photos:",
-        "camera" => "microsoft.windows.camera:",
-        "clock" | "alarms" | "alarms & clock" | "timer" => "ms-clock:",
-        "microsoft store" | "store" => "ms-windows-store:",
-        "edge" | "microsoft edge" => "msedge",
-        "chrome" | "google chrome" => "chrome",
-        "firefox" | "mozilla firefox" => "firefox",
-        "word" | "microsoft word" => "winword",
-        "excel" | "microsoft excel" => "excel",
-        "powerpoint" | "microsoft powerpoint" => "powerpnt",
-        "outlook" => "outlook",
-        "task manager" => "taskmgr",
-        "snipping tool" => "snippingtool",
-        "character map" => "charmap",
-        "weather" => "bingweather:",
-        "maps" => "bingmaps:",
-        _ => return None,
-    })
-}
-
-fn start_menu_dirs() -> Vec<std::path::PathBuf> {
-    let mut v = Vec::new();
-    for var in ["ProgramData", "APPDATA"] {
-        if let Ok(base) = std::env::var(var) {
-            v.push(std::path::Path::new(&base).join("Microsoft").join("Windows").join("Start Menu").join("Programs"));
-        }
-    }
-    v
-}
-
-fn find_shortcut(dir: &std::path::Path, want: &str, depth: u32, best: &mut Option<(u32, std::path::PathBuf)>) {
-    let Ok(rd) = std::fs::read_dir(dir) else { return };
-    for e in rd.flatten() {
-        let p = e.path();
-        if p.is_dir() {
-            if depth < 3 {
-                find_shortcut(&p, want, depth + 1, best);
-            }
-            continue;
-        }
-        if !p.extension().map(|x| x.eq_ignore_ascii_case("lnk")).unwrap_or(false) {
-            continue;
-        }
-        let stem = p.file_stem().map(|s| s.to_string_lossy().to_lowercase()).unwrap_or_default();
-        let rank = if stem == want { 0 } else if stem.starts_with(want) { 1 } else if stem.contains(want) { 2 } else { continue };
-        if best.as_ref().map(|b| rank < b.0).unwrap_or(true) {
-            *best = Some((rank, p));
-        }
-    }
-}
-
-fn resolve_app(what: &str) -> String {
-    let t = what.trim().trim_matches('"');
-    if t.contains(['\\', '/', ':', '.']) {
-        return t.to_string();
-    }
-    let l = t.to_lowercase();
-    if let Some(a) = alias_app(&l) {
-        return a.to_string();
-    }
-    if !cfg!(windows) || l.chars().count() < 3 {
-        return t.to_string();
-    }
-    let mut best: Option<(u32, std::path::PathBuf)> = None;
-    for d in start_menu_dirs() {
-        find_shortcut(&d, &l, 0, &mut best);
-    }
-    best.map(|b| b.1.display().to_string()).unwrap_or_else(|| t.to_string())
-}
-
-fn risky_shortcut(path: &str) -> bool {
-    let stem = std::path::Path::new(path).file_stem().map(|s| s.to_string_lossy().to_lowercase()).unwrap_or_default();
-    ["command prompt", "powershell", "terminal", "registry", "uninstall", "setup", "install", "bash", "wsl", "recovery", "disk", "format", "services", "policy", "computer management", "task scheduler", "system configuration"].iter().any(|w| stem.contains(w))
 }
 
 fn risky_open(target: &str) -> bool {
     let l = target.trim().trim_matches('"').to_lowercase();
     let base = l.rsplit(['\\', '/']).next().unwrap_or(&l).to_string();
-    let stem = base.trim_end_matches(".exe");
-    if ["cmd", "powershell", "pwsh", "wt", "regedit", "bash", "wsl", "diskpart", "format", "msiexec", "control", "gpedit.msc", "services.msc", "diskmgmt.msc", "sh", "zsh", "sudo", "terminal", "gnome-terminal", "konsole", "xterm", "iterm", "kitty", "alacritty", "rm", "dd", "mkfs", "gparted", "disk utility"].contains(&stem) {
+    if ["sh", "bash", "zsh", "sudo", "terminal", "konsole", "xterm", "kitty", "alacritty", "rm", "dd", "mkfs", "gparted"].contains(&base.as_str()) {
         return true;
     }
-    if cfg!(target_os = "macos") && ["script editor", "automator", "warp", "ghostty", "hyper", "migration assistant", "keychain access", "directory utility"].contains(&stem.trim_end_matches(".app")) {
-        return true;
-    }
-    if [".bat", ".cmd", ".ps1", ".vbs", ".vbe", ".js", ".jse", ".wsf", ".msi", ".msix", ".appx", ".reg", ".scr", ".hta", ".lnk", ".com", ".sh", ".command", ".run", ".deb", ".rpm", ".pkg", ".dmg", ".appimage", ".bin", ".py"].iter().any(|e| base.ends_with(e)) {
-        return true;
-    }
-    base.ends_with(".exe") && ["setup", "install", "uninst", "update"].iter().any(|w| base.contains(w))
+    [".sh", ".run", ".appimage", ".bin", ".py", ".js"].iter().any(|e| base.ends_with(e))
 }
 
 pub fn act(c: &ToolCall) -> Result<String, String> {
@@ -1589,8 +561,7 @@ pub fn act(c: &ToolCall) -> Result<String, String> {
         "click" | "double_click" | "right_click" => {
             let ((x, y), it) = target(c, "id", "x", "y")?;
             if let Some(it) = &it {
-                let menu = cfg!(target_os = "macos") && it.role == "menuitem" && it.name.trim() == "Format";
-                if let Some(w) = risky_name(&it.name).filter(|_| !menu) {
+                if let Some(w) = risky_name(&it.name) {
                     if !confirmed {
                         return Err(format!("\"{}\" looks like it could {w} something. Ask the user first with ask, then repeat this click with confirmed=true.", it.name));
                     }
@@ -1600,7 +571,6 @@ pub fn act(c: &ToolCall) -> Result<String, String> {
             let count = if action == "double_click" { 2 } else { num(c, "count").unwrap_or(1).clamp(1, 3) as u32 };
             let pressed = button == "left" && count == 1 && it.as_ref().map(imp::press).unwrap_or(false);
             if !pressed {
-                #[cfg(target_os = "linux")]
                 imp::input_ready("pointer")?;
                 imp::click(x, y, button, count);
             }
@@ -1615,10 +585,6 @@ pub fn act(c: &ToolCall) -> Result<String, String> {
             if in_terminal() && !confirmed {
                 return Err("this is a command window, where typed text can run commands. Tell the user the exact command with ask, then repeat with confirmed=true.".into());
             }
-            #[cfg(target_os = "macos")]
-            if num(c, "id").is_none() && imp::secure() {
-                return Err("that is a password field; the user types passwords themselves".into());
-            }
             let mut placed = false;
             if num(c, "id").is_some() {
                 let ((x, y), it) = target(c, "id", "x", "y")?;
@@ -1632,22 +598,16 @@ pub fn act(c: &ToolCall) -> Result<String, String> {
                 }
             }
             if !placed {
-                #[cfg(target_os = "linux")]
                 imp::input_ready("text")?;
                 imp::type_text(text);
             }
             if enter {
-                #[cfg(target_os = "linux")]
                 if let Err(e) = imp::input_ready("keys") {
                     return Ok(format!("Typed {} characters, but did not press Enter: {e}", text.chars().count()));
                 }
                 settle(60);
                 if let Some(k) = imp::vk_of("enter") {
                     imp::chord(&[k]);
-                }
-                #[cfg(target_os = "linux")]
-                if let Some(n) = imp::input_note() {
-                    return Ok(format!("Typed {} characters, but Enter has not gone through yet. {n}", text.chars().count()));
                 }
             }
             format!("Typed {} characters{}.", text.chars().count(), if enter { " and pressed Enter" } else { "" })
@@ -1669,9 +629,6 @@ pub fn act(c: &ToolCall) -> Result<String, String> {
             if !confirmed {
                 let f = focused();
                 let in_text = f.as_ref().map(|i| matches!(i.role, "field" | "document")).unwrap_or(false);
-                if cfg!(target_os = "macos") && !in_text && low.contains("cmd+") && parts.iter().any(|p| p == "backspace") {
-                    return Err("this moves files to the Trash or empties it. Ask the user first, then repeat with confirmed=true.".into());
-                }
                 if parts.iter().any(|p| p == "delete" || p == "del") && !in_text {
                     return Err("Delete outside a text box can delete files or items. Ask the user first, then repeat with confirmed=true.".into());
                 }
@@ -1684,7 +641,6 @@ pub fn act(c: &ToolCall) -> Result<String, String> {
                     return Err("pressing Enter in a command window runs a command. Ask the user first, then repeat with confirmed=true.".into());
                 }
             }
-            #[cfg(target_os = "linux")]
             imp::input_ready("keys")?;
             for (k, group) in spec.split(", ").enumerate() {
                 let mut vks: Vec<imp::Key> = Vec::new();
@@ -1696,10 +652,6 @@ pub fn act(c: &ToolCall) -> Result<String, String> {
                 }
                 imp::chord(&vks);
             }
-            #[cfg(target_os = "linux")]
-            if let Some(n) = imp::input_note() {
-                return Ok(format!("{spec} has not gone through yet. {n}"));
-            }
             format!("Pressed {spec}.")
         }
         "scroll" => {
@@ -1708,13 +660,11 @@ pub fn act(c: &ToolCall) -> Result<String, String> {
                 Err(_) => scroll_place(),
             };
             let amount = num(c, "amount").unwrap_or(3).clamp(-30, 30);
-            #[cfg(target_os = "linux")]
             imp::input_ready("scroll")?;
             imp::wheel(x, y, amount);
             format!("Scrolled {amount} at {x},{y}.")
         }
         "drag" => {
-            #[cfg(target_os = "linux")]
             imp::input_ready("pointer")?;
             let (a, _) = target(c, "id", "x", "y")?;
             let (b, _) = target(c, "to_id", "to_x", "to_y")?;
@@ -1722,7 +672,6 @@ pub fn act(c: &ToolCall) -> Result<String, String> {
             format!("Dragged from {},{} to {},{}.", a.0, a.1, b.0, b.1)
         }
         "move" => {
-            #[cfg(target_os = "linux")]
             imp::input_ready("pointer")?;
             let ((x, y), _) = target(c, "id", "x", "y")?;
             imp::move_to(x, y);
@@ -1739,19 +688,10 @@ pub fn act(c: &ToolCall) -> Result<String, String> {
             }
             let target = match &site {
                 Some(url) => url.clone(),
-                None if cfg!(windows) => resolve_app(&what),
                 None => what.clone(),
             };
-            if target != what.trim() && target.to_lowercase().ends_with(".lnk") && risky_shortcut(&target) && !confirmed {
-                return Err(format!("opening {what} can run commands or change the system. Ask the user first, then repeat with confirmed=true."));
-            }
             let had = all_windows();
-            imp::open(&target).map_err(|_| format!("could not open {what}. Use the app's name as it appears in the Start menu or app list, a full file path, or a website address like example.com"))?;
-            #[cfg(target_os = "linux")]
-            if imp::sandboxed(&what, site.is_some()) {
-                settle(900);
-                return Ok(format!("Opened {what}. It comes from the Snap Store, which keeps its controls hidden from PC Maxxer, so PC Maxxer cannot read or click inside it. Tell the user it is open and that they can take it from there."));
-            }
+            imp::open(&target).map_err(|_| format!("could not open {what}. Use the app's name as it appears in the app menu, a full file path, or a website address like example.com"))?;
             let came = wait_change(&before, 150, 650) || raise_new(&had) || wait_change(&before, 50, 1200) || raise_new(&had) || wait_change(&before, 50, 2500) || raise_new(&had);
             if came {
                 wait_calm(if brief { 1200 } else { 2500 });
@@ -1852,10 +792,6 @@ fn key_steps(raw: &str) -> Result<Vec<Vec<String>>, String> {
 }
 
 fn scroll_place() -> (i32, i32) {
-    #[cfg(windows)]
-    if let Some(at) = imp::front_center() {
-        return at;
-    }
     let last = LAST.lock().unwrap_or_else(|e| e.into_inner());
     last.items.iter().map(|(_, i)| i).find(|i| i.role == "document" || i.role == "pane").map(|i| ((i.rect[0] + i.rect[2]) / 2, (i.rect[1] + i.rect[3]) / 2)).unwrap_or((600, 400))
 }
@@ -1878,7 +814,6 @@ pub fn tool(c: &ToolCall) -> ToolOut {
         Ok(text) => {
             let first = text.lines().next().unwrap_or("").to_string();
             let title = if first.starts_with("Clicked ") { first.trim_end_matches('.').to_string() } else { title };
-            #[cfg(target_os = "linux")]
             let title = if action == "close" && first.contains("is still open") { first.split(" is still open").next().map(|w| format!("Could not close {w}")).unwrap_or(title) } else { title };
             ToolOut { ok: true, model: text.clone(), title, detail: first, path: None, added: 0, removed: 0 }
         }

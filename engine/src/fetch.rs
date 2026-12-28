@@ -251,16 +251,11 @@ fn take_turn(job: &Job) -> Option<File> {
 
 fn quiet(mut c: Command) -> Command {
     c.stdout(Stdio::piped()).stderr(Stdio::null()).stdin(Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        c.creation_flags(0x0800_0000);
-    }
     c
 }
 
 fn open_url(url: &str, range: Option<(u64, u64)>) -> Result<Child, String> {
-    let mut c = Command::new(if cfg!(windows) { "curl.exe" } else { "curl" });
+    let mut c = Command::new("curl");
     c.args(["-L", "-s", "--fail", "-A", "LocalMaxxer", "--speed-limit", "2000", "--speed-time", "30", "--connect-timeout", "20"]);
     if let Some((a, b)) = range {
         c.args(["-r", &format!("{a}-{b}")]);
@@ -298,9 +293,7 @@ struct Shared<'a> {
 
 fn disk_word(e: &std::io::Error) -> String {
     match e.raw_os_error() {
-        Some(112) if cfg!(windows) => "The drive is full. Free some space, then press Try again.".into(),
-        Some(39) if cfg!(windows) => "The drive is full. Free some space, then press Try again.".into(),
-        Some(28) if !cfg!(windows) => "The drive is full. Free some space, then press Try again.".into(),
+        Some(28) => "The drive is full. Free some space, then press Try again.".into(),
         _ => format!("The drive did not accept the file: {e}"),
     }
 }

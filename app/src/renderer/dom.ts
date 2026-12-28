@@ -1,8 +1,8 @@
 type Child = Node | string | number | null | undefined | false;
 type Attrs = Record<string, unknown> | null;
 
-export const PC = window.lmx.platform === 'darwin' ? 'Mac' : 'PC';
-export const KEY = PC === 'Mac' ? '⌘' : 'Ctrl+';
+export const PC = 'PC';
+export const KEY = 'Ctrl+';
 
 const PHASE: [RegExp, number][] = [[/\bspinner(-sm|-xs)?\b/, 900], [/\b(sp-dot|job-dot)\b/, 1400], [/\bchip-dot\b.*\bloading\b|\bloading\b.*\bchip-dot\b/, 1000]];
 

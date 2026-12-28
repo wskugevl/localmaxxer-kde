@@ -333,19 +333,14 @@ Safety:
 - If the user presses Esc or Stop, everything stops."###;
 
 pub fn pc_context() -> String {
-    let hint = if cfg!(windows) {
-        "open takes the name of any installed app."
-    } else if cfg!(target_os = "macos") {
-        "This is a Mac: use cmd instead of ctrl for shortcuts (cmd+s save, cmd+c copy, cmd+v paste, cmd+a select all). The app's menu bar (File, Edit, View) is in the controls list. Apps to open by name: TextEdit, Calculator, Preview, Finder, Safari, or any app in /Applications."
-    } else {
-        "This is Linux: apps to open by name include the text editor, calculator, files, firefox, or any app in the app menu. Prefer clicking controls by id over x and y."
-    };
-    format!("System: {}. Today: {}. {hint}", if cfg!(windows) { "Windows" } else if cfg!(target_os = "macos") { "macOS" } else { "Linux" }, today())
+    let hint = "This is Linux (KDE Plasma 6 Wayland): apps to open by name include kate, dolphin, konsole, firefox, or any app in the app menu. Prefer clicking controls by id over x and y.";
+    format!("System: Linux (KDE Plasma 6 Wayland). Today: {}. {hint}", today())
 }
 
 pub const DO_IT: &str = "\n\nWhen the user wants a file made or changed, or a command run, do it with a tool call right away. Never put the file in your answer instead, and never say it is done before the tool has answered.";
 
-pub fn system_prompt(cfg: &AgentCfg) -> String {    let os = if cfg!(windows) { "Windows, shell is PowerShell".to_string() } else if cfg!(target_os = "macos") { format!("macOS, shell is {}", shell_name()) } else { format!("Linux, shell is {}", shell_name()) };
+pub fn system_prompt(cfg: &AgentCfg) -> String {
+    let os = format!("Linux, shell is {}", shell_name());
     format!("Working folder: {}. System: {os}. Today: {}. Web lookups allowed: {}.", cfg.workspace.display(), today(), cfg.web_max)
 }
 
@@ -597,12 +592,11 @@ fn mistyped(cfg: &AgentCfg, p: &Path) -> Option<PathBuf> {
 }
 
 pub fn home_dir() -> Option<PathBuf> {
-    let v = if cfg!(windows) { std::env::var_os("USERPROFILE") } else { std::env::var_os("HOME") };
-    v.filter(|s| !s.is_empty()).map(PathBuf::from)
+    std::env::var_os("HOME").filter(|s| !s.is_empty()).map(PathBuf::from)
 }
 
 fn fold(s: String) -> String {
-    if cfg!(any(windows, target_os = "macos")) { s.to_lowercase() } else { s }
+    s
 }
 
 fn under(dir: &Path, p: &Path) -> bool {
@@ -1109,9 +1103,6 @@ fn tasks() -> &'static Mutex<HashMap<String, Bg>> {
 pub fn shell_name() -> &'static str {
     static S: OnceLock<&'static str> = OnceLock::new();
     S.get_or_init(|| {
-        if cfg!(windows) {
-            return "PowerShell";
-        }
         let user = std::env::var("SHELL").unwrap_or_default();
         if user.ends_with("/zsh") && Path::new(&user).exists() {
             "zsh"
@@ -1126,50 +1117,27 @@ pub fn shell_name() -> &'static str {
 }
 
 fn shell_cmd(command: &str) -> Command {
-    if cfg!(windows) {
-        let mut c = Command::new("powershell.exe");
-        c.args(["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", &format!("[Console]::OutputEncoding=[Text.Encoding]::UTF8; $ProgressPreference='SilentlyContinue'; {command}")]);
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            c.creation_flags(0x0800_0000);
-        }
-        c
-    } else {
-        let (exe, login) = match shell_name() {
-            "zsh" => (if Path::new("/bin/zsh").exists() { "/bin/zsh".to_string() } else { std::env::var("SHELL").unwrap_or_else(|_| "zsh".into()) }, true),
-            "bash" => ("/bin/bash".to_string(), true),
-            _ => ("/bin/sh".to_string(), false),
-        };
-        let mut c = Command::new(exe);
-        if login {
-            c.arg("-l");
-        }
-        c.args(["-c", command]);
-        c.env("TERM", "dumb").env("NO_COLOR", "1").env("PAGER", "cat").env("GIT_PAGER", "cat");
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            c.process_group(0);
-        }
-        c
+    let (exe, login) = match shell_name() {
+        "zsh" => (if Path::new("/bin/zsh").exists() { "/bin/zsh".to_string() } else { std::env::var("SHELL").unwrap_or_else(|_| "zsh".into()) }, true),
+        "bash" => ("/bin/bash".to_string(), true),
+        _ => ("/bin/sh".to_string(), false),
+    };
+    let mut c = Command::new(exe);
+    if login {
+        c.arg("-l");
     }
+    c.args(["-c", command]);
+    c.env("TERM", "dumb").env("NO_COLOR", "1").env("PAGER", "cat").env("GIT_PAGER", "cat");
+    {
+        use std::os::unix::process::CommandExt;
+        c.process_group(0);
+    }
+    c
 }
 
 fn kill_tree(child: &mut std::process::Child) -> bool {
     let pid = child.id().to_string();
-    if cfg!(windows) {
-        let mut k = Command::new("taskkill");
-        k.args(["/T", "/F", "/PID", &pid]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            k.creation_flags(0x0800_0000);
-        }
-        let _ = k.status();
-    } else {
-        let _ = Command::new("kill").args(["-TERM", &format!("-{pid}")]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
-    }
+    let _ = Command::new("kill").args(["-TERM", &format!("-{pid}")]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
     child.kill().is_ok() || child.try_wait().map(|s| s.is_some()).unwrap_or(false)
 }
 

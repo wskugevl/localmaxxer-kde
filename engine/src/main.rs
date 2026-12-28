@@ -18,8 +18,6 @@ mod iqgrid;
 mod json;
 mod kernels;
 mod model;
-#[cfg(target_arch = "aarch64")]
-mod neon;
 mod pool;
 mod quant;
 mod leash;
@@ -29,10 +27,6 @@ mod tokenizer;
 mod tuner;
 mod tts;
 mod whisper;
-#[cfg(windows)]
-#[path = "win32.rs"]
-mod os;
-#[cfg(not(windows))]
 #[path = "posix.rs"]
 mod os;
 
@@ -62,9 +56,7 @@ pub fn compute_threads() -> usize {
     if std::env::var("LMX_ALLCORES").is_ok() {
         return n;
     }
-    if n >= 6 {
-        if cfg!(target_os = "linux") { n - 1 } else { n - 2 }
-    } else if n >= 3 {
+    if n >= 3 {
         n - 1
     } else {
         n
@@ -190,9 +182,7 @@ fn load(state: &Shared, id: &str, context: usize, variant: Option<&str>, turbo: 
     let (engine, used) = runtime::load(id, compute_threads(), context, prefer.as_deref(), turbo)?;
     let engine = Arc::new(engine);
     let weak = Arc::downgrade(&engine);
-    if !cfg!(target_os = "macos") {
-        runtime::start_ram_warm(&engine);
-    }
+    runtime::start_ram_warm(&engine);
     runtime::WARMING.store(true, Ordering::Relaxed);
     std::thread::spawn(move || runtime::warm(weak));
     let mut s = lock(state);
@@ -345,19 +335,7 @@ fn handle(msg: Json, state: &Shared) {
             let video = msg.bool_of("video").unwrap_or(false);
             let engine = lock(state).model.as_ref().map(|m| Arc::clone(&m.engine));
             if let Some(engine) = engine {
-                let shared = Arc::clone(state);
                 std::thread::spawn(move || {
-                    let engine = if cfg!(target_os = "macos") {
-                        let held = Arc::downgrade(&engine);
-                        drop(engine);
-                        while held.strong_count() > 0 && (runtime::WARMING.load(Ordering::Relaxed) || !lock(&shared).gens.is_empty()) {
-                            std::thread::sleep(Duration::from_millis(50));
-                        }
-                        let Some(engine) = held.upgrade() else { return };
-                        engine
-                    } else {
-                        engine
-                    };
                     let t = Instant::now();
                     let r = runtime::prime(&engine, effort, video);
                     if !runtime::has_tool_base(&engine, effort, video) {
@@ -585,7 +563,6 @@ fn handle(msg: Json, state: &Shared) {
                     let (tx, rx) = std::sync::mpsc::channel();
                     lock(&state).agents.insert(gid.clone(), tx);
                     std::thread::spawn(move || {
-                        runtime::await_warm(&cancel);
                         runtime::generate_agent(engine, gid.clone(), messages, params, cancel, cfg, rx);
                         let mut s = lock(&state);
                         s.gens.remove(&gid);
@@ -595,7 +572,6 @@ fn handle(msg: Json, state: &Shared) {
                 }
                 None => {
                     std::thread::spawn(move || {
-                        runtime::await_warm(&cancel);
                         runtime::generate(engine, gid.clone(), messages, params, cancel);
                         let mut s = lock(&state);
                         s.gens.remove(&gid);

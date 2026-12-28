@@ -114,7 +114,7 @@ function titlebar(): HTMLElement {
   pcBtn.append(pcIc);
   return h('header', { class: 'titlebar' }, h('div', { class: 'brand' }, logo(20), h('span', { class: 'brand-name' }, 'Local', h('b', null, 'Maxxer'))), h('div', { class: 'tb-spacer' }), pill, pcBtn, themeBtn);
 }
-document.documentElement.classList.add(`os-${window.lmx.platform === 'darwin' ? 'mac' : window.lmx.platform === 'win32' ? 'win' : 'linux'}`);
+document.documentElement.classList.add('os-linux');
 
 function setWindowIcon(): void {
   const img = new Image();

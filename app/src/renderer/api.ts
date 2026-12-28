@@ -86,8 +86,6 @@ export interface LmxBridge {
   videosDir(): Promise<string | null>;
   existing(list: string[]): Promise<string[]>;
   openMediaDir(kind: 'videos' | 'images'): Promise<boolean>;
-  pcPermission(): Promise<{ platform: string; accessibility: boolean; microphone: string; wayland: boolean } | null>;
-  pcPermissionAsk(kind: 'accessibility' | 'microphone' | 'input'): Promise<boolean>;
   pcVoice(cfg: { whisper: string; lang: string; mic: string; gen: { model: string; variant?: string; context: number; turbo?: boolean; think_limit?: number } }): Promise<boolean>;
   wakeWordStatus(): Promise<WakeWordStatus | null>;
   wakeWordConfig(patch?: Partial<WakeWordConfig>): Promise<WakeWordStatus | null>;

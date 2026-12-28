@@ -1432,7 +1432,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
         draw();
       } catch (err) {
         const name = err instanceof DOMException ? err.name : '';
-        toast(name === 'NotFoundError' ? `No microphone was found on this ${PC}. Plug one in to use voice typing.` : name === 'NotAllowedError' ? window.lmx.platform === 'win32' ? 'The microphone is blocked. Allow desktop apps to use it in Windows Settings → Privacy → Microphone.' : window.lmx.platform === 'darwin' ? 'The microphone is blocked. Allow LocalMaxxer in System Settings → Privacy & Security → Microphone.' : 'The microphone is blocked. Allow it in your sound settings.' : 'LocalMaxxer could not start the microphone.');
+        toast(name === 'NotFoundError' ? 'No microphone was found on this PC. Plug one in to use voice typing.' : name === 'NotAllowedError' ? 'The microphone is blocked. Allow it in your sound settings.' : 'LocalMaxxer could not start the microphone.');
       }
     };
     btn.addEventListener('mousedown', (e) => e.preventDefault());
@@ -2239,7 +2239,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
       sec('pc', 'cpu', `This ${PC}`,
         h('div', { class: 'card set-card' },
           h('div', { class: 'pc-strip flat' },
-            pcItem('gpu', g ? g.name : 'No GPU', g ? PC === 'Mac' ? 'Shared memory' : `${fmt(g.vram_gb, 1)} GB` : 'CPU only'),
+            pcItem('gpu', g ? g.name : 'No GPU', g ? `${fmt(g.vram_gb, 1)} GB` : 'CPU only'),
             pcItem('ram', `${fmt(ctx.hw.ram.installed_gb ?? ctx.hw.ram.total_gb)} GB RAM`, `${fmt(b.ram_bw_gbs)} GB/s`),
             pcItem('cpu', ctx.hw.cpu.brand.replace(/\(R\)|\(TM\)|CPU|@.*$/g, '').replace(/\s+/g, ' ').trim(), `${ctx.hw.cpu.physical_cores} cores`),
           ),
@@ -2316,7 +2316,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
         : stage === 'check' ? [h('button', { class: 'btn btn-sm btn-ghost', type: 'button', disabled: true }, h('span', { class: 'spinner-xs' }), 'Checking')]
         : error ? [state('bad', error), h('button', { class: 'btn btn-sm btn-ghost', type: 'button', onclick: () => void (upd?.newer && upd.installable ? install() : check()) }, icon('refresh', 14), 'Try again')]
         : upd?.newer && upd.asset && upd.installable ? [state('new', `Version ${upd.latest} is here`), h('button', { class: 'btn btn-sm btn-primary', type: 'button', onclick: () => void install() }, icon('download', 14), `Update · ${mb(upd.asset.size)} MB`)]
-        : upd?.newer ? [state('new', `Version ${upd.latest} is here. ${window.lmx.platform === 'darwin' ? 'Download it and drag it to Applications to get it.' : 'Run the installer again to get it.'}`), again()]
+        : upd?.newer ? [state('new', `Version ${upd.latest} is here. Run the installer again to get it.`), again()]
         : upd ? [state('ok', icon('check', 14) as unknown as Node, 'Up to date'), again()]
         : [h('button', { class: 'btn btn-sm btn-ghost', type: 'button', onclick: () => void check() }, icon('refresh', 14), 'Check for updates')]
       ));
@@ -2451,54 +2451,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     hudRate.textContent = last?.stats ? `${fmt(last.stats.tok_s, 1)} tok/s` : '—';
   }
 
-  async function pcAllowed(voice: boolean): Promise<boolean> {
-    const s = await window.lmx.pcPermission();
-    if (!s || s.platform !== 'darwin') return true;
-    if (s.accessibility && (!voice || s.microphone === 'granted')) return true;
-    return new Promise<boolean>((resolve) => {
-      let done = false;
-      const finish = (ok: boolean) => {
-        if (done) return;
-        done = true;
-        back.remove();
-        resolve(ok);
-      };
-      const row = (title: string, sub: string, ok: boolean, label: string, kind: 'accessibility' | 'microphone' | 'input') =>
-        h('div', { class: 'pcp-row' },
-          h('span', { class: `pcp-dot ${ok ? 'ok' : ''}` }),
-          h('div', { class: 'pcp-text' }, h('b', null, title), h('small', null, sub)),
-          ok ? h('span', { class: 'pcp-ok' }, 'Allowed') : h('button', { class: 'btn btn-sm', type: 'button', onclick: async () => { await window.lmx.pcPermissionAsk(kind); void recheck(); } }, label),
-        );
-      const body = h('div', { class: 'pcp-rows' });
-      const status = h('p', { class: 'pcp-note' }, 'After you switch LocalMaxxer on in System Settings, come back and press Check again. Already on? Switch it off and on again.');
-      const render = (st: { accessibility: boolean; microphone: string }) => {
-        body.replaceChildren(
-          row('Accessibility', 'Required. Lets Qwen 4 read app windows, click and type.', st.accessibility, 'Open Settings', 'accessibility'),
-          ...(voice ? [row('Microphone', 'Required for voice. Your voice is turned into text on this Mac.', st.microphone === 'granted', 'Allow', 'microphone')] : []),
-          row('Input Monitoring', 'Optional. Lets the Esc key stop PC Maxxer. The Stop button always works.', false, 'Open Settings', 'input'),
-        );
-      };
-      const recheck = async () => {
-        const st = await window.lmx.pcPermission();
-        if (!st) return;
-        if (st.accessibility && (!voice || st.microphone === 'granted')) finish(true);
-        else render(st);
-      };
-      render(s);
-      const back = h('div', { class: 'modal-back' }, h('div', { class: 'modal pcp' },
-        h('button', { class: 'modal-x', type: 'button', 'aria-label': 'Close', onclick: () => finish(false) }, icon('close', 15)),
-        h('div', { class: 'pcp-head' }, pcMark(22), h('h3', null, 'Let PC Maxxer use your Mac')),
-        h('p', { class: 'pcp-sub' }, 'macOS asks you to allow this once. Everything stays on your Mac.'),
-        body,
-        status,
-        h('div', { class: 'pcp-btns' }, h('button', { class: 'btn btn-ghost', type: 'button', onclick: () => finish(false) }, 'Cancel'), h('button', { class: 'btn btn-primary', type: 'button', onclick: () => void recheck() }, 'Check again')),
-      ));
-      document.body.append(back);
-    });
-  }
-
   async function startVoicePc() {
-    if (!(await pcAllowed(true))) return;
     const q = pcModel();
     if (!extCfg?.enabled && (!q || !hasQwen4())) {
       toast('PC Maxxer (Voice) needs Qwen 4. Download it in Settings → Models first.');
@@ -2547,7 +2500,6 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
   async function setChatPc(v: boolean) {
     if (v && !extCfg?.enabled) {
       const q = pcModel();
-      if (!(await pcAllowed(false))) return;
       if (!q || !hasQwen4()) {
         toast('PC Maxxer needs Qwen 4. Download it in Settings → Models first.');
         return;
@@ -2638,10 +2590,10 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
   sendBtn.addEventListener('click', () => (active ? stop() : void submit()));
 
   document.addEventListener('keydown', (e) => {
-    if ((PC === 'Mac' ? e.metaKey : e.ctrlKey) && (e.key === 'k' || e.key === 'K')) {
+    if (e.ctrlKey && (e.key === 'k' || e.key === 'K')) {
       e.preventDefault();
       openSearch();
-    } else if ((PC === 'Mac' ? e.metaKey : e.ctrlKey) && (e.key === 'b' || e.key === 'B')) {
+    } else if (e.ctrlKey && (e.key === 'b' || e.key === 'B')) {
       e.preventDefault();
       setCollapsed(!collapsed);
     } else if (e.key === 'Escape') {
@@ -2678,7 +2630,6 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     }
     if (isPcChat() && !extCfg?.enabled) {
       const q = pcModel();
-      if (!(await pcAllowed(false))) return;
       if (!q || !downloaded.has(q.id)) {
         toast('PC Maxxer needs Qwen 4. Download it in Settings → Models first.');
         return;

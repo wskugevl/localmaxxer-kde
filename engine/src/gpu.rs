@@ -168,7 +168,7 @@ impl Gpu {
             let _ = qf;
             let new = props.api_version >= vk::make_api_version(0, 1, 3, 0);
             (
-                new && q13.shader_integer_dot_product == vk::TRUE && !cfg!(target_os = "macos") && std::env::var("LMX_NODOT8").is_err(),
+                new && q13.shader_integer_dot_product == vk::TRUE && std::env::var("LMX_NODOT8").is_err(),
                 new && q13.subgroup_size_control == vk::TRUE && q13.compute_full_subgroups == vk::TRUE,
                 q12.subgroup_broadcast_dynamic_id == vk::TRUE,
                 q12.timeline_semaphore == vk::TRUE,
@@ -197,8 +197,7 @@ impl Gpu {
                 Ok("2") if has_timeline => 2,
                 Ok(_) if has_timeline => 1,
                 Ok(_) => 0,
-                Err(_) if cfg!(target_os = "macos") => 1,
-                Err(_) if cfg!(target_os = "linux") && !coherent_amd && has_timeline => 2,
+                Err(_) if !coherent_amd && has_timeline => 2,
                 Err(_) => 0,
             }
         };
@@ -217,9 +216,6 @@ impl Gpu {
         let mut ext_names = Vec::new();
         if coherent_amd {
             ext_names.push(vk::AMD_DEVICE_COHERENT_MEMORY_NAME.as_ptr());
-        }
-        if has_ext(c"VK_KHR_portability_subset") {
-            ext_names.push(c"VK_KHR_portability_subset".as_ptr());
         }
         let mut dci = vk::DeviceCreateInfo::default().queue_create_infos(&qci).push_next(&mut f2);
         if !ext_names.is_empty() {
@@ -346,9 +342,6 @@ impl Gpu {
             ("moe_fin", MOE_FIN),
             ("q8rows", Q8ROWS),
         ] {
-            if cfg!(target_os = "macos") && matches!(n, "t_attf" | "t_attbq") {
-                continue;
-            }
             g.add_pipeline(n, spv)?;
         }
         if g.dot8 && g.add_pipeline("moe_q8", MOE_Q8).is_err() {

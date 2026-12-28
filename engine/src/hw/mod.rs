@@ -18,7 +18,7 @@ impl HwReport {
     }
 
     pub fn compute_gpu(&self) -> Option<&gpu::GpuInfo> {
-        self.primary_gpu().filter(|g| g.discrete || cfg!(target_os = "macos"))
+        self.primary_gpu().filter(|g| g.discrete)
     }
 
     pub fn to_json(&self) -> Json {

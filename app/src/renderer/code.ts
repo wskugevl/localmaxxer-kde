@@ -8,7 +8,7 @@ export interface CodeLine {
   tokens: Line;
 }
 
-const SHELL = window.lmx.platform === 'win32' ? 'ps1' : 'bash';
+const SHELL = 'bash';
 const shown = new WeakMap<HTMLElement, string[]>();
 
 export function plainLines(text: string, lang = ''): CodeLine[] {

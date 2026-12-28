@@ -25,10 +25,9 @@ interface OrbState {
   waylandGlowOff?: boolean;
 }
 
-const FORWARD = process.platform !== 'linux';
 const WIDE_W = 520;
-const VOICE_W = FORWARD ? WIDE_W : 240;
-const TEXT_W = FORWARD ? WIDE_W : 280;
+const VOICE_W = 240;
+const TEXT_W = 280;
 const ORB_H = 88;
 const CAP_W = 760;
 const CAP_H = 140;
@@ -134,10 +133,7 @@ export class PcOverlay {
       if (this.fromUs(e.sender) && typeof dx === 'number' && typeof dy === 'number' && Number.isFinite(dx) && Number.isFinite(dy)) this.drag(dx, dy);
     });
     ipcMain.on('pcx:hit', (e, on: unknown) => {
-      if (FORWARD && this.fromUs(e.sender) && this.orb && !this.orb.isDestroyed() && e.sender.id === this.orb.webContents.id) {
-        if (on === true) this.orb.setIgnoreMouseEvents(false);
-        else this.orb.setIgnoreMouseEvents(true, { forward: true });
-      } else if (!FORWARD && this.fromUs(e.sender) && this.orb && !this.orb.isDestroyed() && e.sender.id === this.orb.webContents.id) {
+      if (this.fromUs(e.sender) && this.orb && !this.orb.isDestroyed() && e.sender.id === this.orb.webContents.id) {
         if (this.narrowTimer) clearTimeout(this.narrowTimer);
         this.narrowTimer = null;
         if (on === true) {
@@ -184,7 +180,6 @@ export class PcOverlay {
       webPreferences: webPrefs(o.preload),
     });
     win.setAlwaysOnTop(true, 'screen-saver');
-    if (process.platform === 'darwin') win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
     if (o.clickThrough) win.setIgnoreMouseEvents(true);
     win.on('page-title-updated', (e) => e.preventDefault());
     win.once('ready-to-show', () => win.showInactive());
@@ -382,7 +377,6 @@ export class PcOverlay {
     this.orbFor = kind;
     this.wide = false;
     const o = this.overlayWindow({ w: this.orbWidth(), h: ORB_H, focusable: true, clickThrough: false, url: `pc-overlay.html?orb=${kind}`, preload: true, title: kind === 'voice' ? 'PC Maxxer (Voice)' : 'PC Maxxer (Text)' });
-    if (FORWARD) o.setIgnoreMouseEvents(true, { forward: true });
     o.on('closed', () => {
       if (this.orb === o) this.orb = null;
     });

@@ -16,10 +16,6 @@ rm -f "$HOME/.local/bin/localmaxxer" "$share/applications/localmaxxer.desktop" "
 desk="$(xdg-user-dir DESKTOP 2>/dev/null || echo "$HOME/Desktop")"
 rm -f "$desk/localmaxxer.desktop"
 command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$share/applications" >/dev/null 2>&1
-if [ -f /etc/apparmor.d/localmaxxer ]; then
-  say 'Removing the AppArmor rule (needs sudo)...'
-  sudo sh -c 'apparmor_parser -R /etc/apparmor.d/localmaxxer 2>/dev/null; rm -f /etc/apparmor.d/localmaxxer' || say 'Could not remove /etc/apparmor.d/localmaxxer; delete it with sudo if you like.'
-fi
 data="${XDG_CONFIG_HOME:-$HOME/.config}/LocalMaxxer"
 targets="$data
 $share/LocalMaxxer"

@@ -300,7 +300,6 @@ pub fn tier(hw: &HwReport, b: &Budget) -> Tier {
     };
     let ram = (hw.ram.installed_bytes as f64 / GIB).round();
     let headline = match gpu_class {
-        _ if cfg!(target_os = "macos") => format!("{} · {ram:.0}GB unified memory", hw.cpu.brand),
         "cpu" => format!("CPU-only PC · {ram:.0}GB RAM"),
         c => format!("{} GPU · {ram:.0}GB RAM", c.to_uppercase()),
     };
@@ -346,14 +345,11 @@ fn warnings(hw: &HwReport, b: &Budget) -> Vec<Json> {
         if g.vram_budget_bytes.is_some() && g.discrete {
             let others = g.vram_bytes.saturating_sub(g.usable_vram_bytes()) as f64 / GIB;
             if others > 1.5 {
-                add("info", "VRAM in use by other apps", format!("About {others:.1}GB of VRAM is taken by Windows and open apps. Closing games or GPU-heavy apps frees more room for experts."));
+                add("info", "VRAM in use by other apps", format!("About {others:.1}GB of VRAM is taken by the desktop compositor and open apps. Closing games or GPU-heavy apps frees more room for experts."));
             }
         }
         if g.vendor_id == 0x1002 && g.coop_matrix_ext && !g.coop_matrix_usable() {
             add("info", "No matrix cores on this GPU", "Your Radeon has no matrix units, so LocalMaxxer uses its fast int8 dot-product path instead (and ignores the driver's emulated matrix mode).".to_string());
-        }
-        if g.vendor_id == 0x10DE {
-            add("info", "NVIDIA GPU", "Running on Vulkan today; the CUDA fast path arrives in a later phase.".to_string());
         }
     }
     w

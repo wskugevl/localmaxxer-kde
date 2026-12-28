@@ -1,6 +1,5 @@
 use super::{Item, View, STOP};
 use std::collections::HashMap;
-use std::ffi::{c_void, CString};
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -22,19 +21,11 @@ pub fn capture_screen(max_width: u32) -> Result<(i32, i32, String, String, Strin
 pub type Key = u32;
 
 static ARMED: AtomicBool = AtomicBool::new(false);
-static SENT_KEYS: AtomicBool = AtomicBool::new(false);
-static NOTED: AtomicBool = AtomicBool::new(false);
 static INJECTING: AtomicBool = AtomicBool::new(false);
 static BUS: Mutex<Option<Bus>> = Mutex::new(None);
 
 extern "C" {
     fn getuid() -> u32;
-}
-
-#[link(name = "dl")]
-extern "C" {
-    fn dlopen(name: *const i8, flags: i32) -> *mut c_void;
-    fn dlsym(h: *mut c_void, name: *const i8) -> *mut c_void;
 }
 
 struct W {
@@ -430,25 +421,11 @@ impl Frame {
 }
 
 fn skip_app(app: &str) -> bool {
-    matches!(app.to_ascii_lowercase().as_str(), "localmaxxer" | "electron" | "gnome-shell" | "plasmashell" | "xfce4-panel" | "xfdesktop" | "mutter-x11-frames")
+    matches!(app.to_ascii_lowercase().as_str(), "localmaxxer" | "electron" | "plasmashell")
 }
 
 fn permission_prompt(app: &str, win: &str) -> bool {
     app.starts_with("xdg-desktop-portal") && matches!(win, "Remote Desktop" | "Screen Share" | "Screen Sharing" | "Remote Interaction" | "Allow Remote Interaction")
-}
-
-fn asking_permission() -> bool {
-    with_bus(|b| {
-        let root = Acc { bus: ROOT.0.into(), path: ROOT.1.into() };
-        for app in kids(b, &root) {
-            let an = name(b, &app);
-            if an.starts_with("xdg-desktop-portal") && kids(b, &app).iter().any(|w| permission_prompt(&an, &name(b, w))) {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    })
-    .unwrap_or(false)
 }
 
 fn list_frames(b: &mut Bus) -> Vec<Frame> {
@@ -461,7 +438,7 @@ fn list_frames(b: &mut Bus) -> Vec<Frame> {
         }
         for w in kids(b, &app).into_iter().take(12) {
             let nm = name(b, &w);
-            if (app_name == "gjs" && nm.starts_with("Desktop Icons")) || permission_prompt(&app_name, &nm) {
+            if permission_prompt(&app_name, &nm) {
                 continue;
             }
             let st = states(b, &w);
@@ -500,11 +477,11 @@ fn norm(s: &str) -> String {
 
 fn aliases(l: &str) -> Vec<&str> {
     match l {
-        "notepad" | "text editor" | "editor" | "editeur" | "notes" => vec!["kate", "text editor", "gnome-text-editor", "gedit", "mousepad", "xed", "pluma"],
-        "calc" | "calculator" | "calculatrice" => vec!["kcalc", "calculator", "gnome-calculator", "galculator"],
-        "paint" | "mspaint" | "drawing" => vec!["kolourpaint", "gimp", "drawing", "pinta"],
-        "explorer" | "file explorer" | "files" | "file manager" | "fichiers" | "explorateur" => vec!["dolphin", "files", "nautilus", "thunar", "nemo"],
-        "settings" | "control panel" | "parametres" | "reglages" => vec!["systemsettings", "settings", "gnome-control-center"],
+        "notepad" | "text editor" | "editor" | "editeur" | "notes" => vec!["kate", "kwrite", "text editor"],
+        "calc" | "calculator" | "calculatrice" => vec!["kcalc", "calculator"],
+        "paint" | "mspaint" | "drawing" => vec!["kolourpaint", "gimp", "drawing"],
+        "explorer" | "file explorer" | "files" | "file manager" | "fichiers" | "explorateur" => vec!["dolphin", "files"],
+        "settings" | "control panel" | "parametres" | "reglages" => vec!["systemsettings", "settings"],
         "browser" | "web browser" | "edge" | "chrome" | "google chrome" | "navigateur" => vec!["brave", "brave-browser", "firefox", "google chrome", "chromium"],
         "terminal" | "console" => vec!["konsole", "alacritty", "kitty", "xterm"],
         "musique" | "youtube music" | "yt music" | "ytm" => vec!["youtube-music-desktop-app", "ytmdesktop"],
@@ -548,91 +525,26 @@ fn best_match(frames: &[Frame], want: &str) -> Option<usize> {
     best.map(|b| b.1)
 }
 
-fn front_is_target() -> bool {
-    with_bus(|b| {
-        let frames = list_frames(b);
-        let tg = lock(&TARGET).clone();
-        Ok(match frames.iter().find(|f| f.st & ACTIVE != 0) {
-            Some(f) => tg.map(|t| t == f.acc).unwrap_or(true),
-            None => false,
-        })
-    })
-    .unwrap_or(!wayland())
-}
-
 fn raise_target() {
     let Some(t) = lock(&TARGET).clone() else { return };
     let _ = with_bus(|b| {
-        let nm = name(b, &t);
         let _ = b.call(&t.bus, &t.path, "org.a11y.atspi.Component", "GrabFocus", &[]);
-        if !wayland() && !nm.is_empty() {
-            if which("wmctrl") {
-                let _ = std::process::Command::new("wmctrl").arg("-a").arg(&nm).status();
-            } else if which("xdotool") {
-                let _ = std::process::Command::new("xdotool").args(["search", "--name", &nm, "windowactivate"]).status();
-            }
-        }
         Ok(())
     });
     std::thread::sleep(Duration::from_millis(150));
 }
 
-fn target_title() -> String {
-    with_bus(|b| {
-        let frames = list_frames(b);
-        let tg = lock(&TARGET).clone();
-        Ok(frames.iter().find(|f| Some(&f.acc) == tg.as_ref()).map(|f| f.title()).unwrap_or_default())
-    })
-    .unwrap_or_default()
-}
-
 pub fn input_ready(kind: &str) -> Result<(), String> {
-    if kde_wayland::active() {
-        if kde_wayland::uinput_available() {
-            return Ok(());
-        }
-        if kind == "pointer" {
-            return Err("KDE Wayland pointer control needs /dev/uinput access (add your user to the uinput group).".into());
-        }
+    if !kde_wayland::active() {
+        return Err("This fork requires a KDE Plasma 6 Wayland session.".into());
     }
-    if kind == "pointer" {
-        return if wayland() { Err("on this Wayland desktop clicks by x and y land in the wrong place. Click controls by id from the list instead.".into()) } else { Ok(()) };
-    }
-    if kind == "scroll" && !wayland() {
+    if kde_wayland::uinput_available() {
         return Ok(());
     }
     if kind == "text" && super::text_target().is_some() {
         return Ok(());
     }
-    if asking_permission() {
-        return Err("GNOME is asking the user whether LocalMaxxer may press keys (a Remote Desktop window with Share and Cancel). Never click it yourself. Ask the user to click Share there, then try again.".into());
-    }
-    if front_is_target() {
-        return Ok(());
-    }
-    raise_target();
-    if front_is_target() {
-        return Ok(());
-    }
-    let t = target_title();
-    let what = if t.is_empty() { "The window PC Maxxer works in".to_string() } else { format!("\"{t}\"") };
-    if kind == "text" {
-        return Err(format!("{what} is not the window in front, so typing would reach another app. Type into a field by id (type with id and text), or ask the user to click on that window."));
-    }
-    Err(format!("{what} is not the window in front, so keys would reach another app. Click buttons by id and type into fields by id instead, or ask the user to click on that window."))
-}
-
-pub fn input_note() -> Option<String> {
-    if !SENT_KEYS.load(Ordering::SeqCst) || NOTED.swap(true, Ordering::SeqCst) {
-        return None;
-    }
-    for _ in 0..6 {
-        std::thread::sleep(Duration::from_millis(100));
-        if asking_permission() {
-            return Some("GNOME is asking the user whether LocalMaxxer may press keys (a Remote Desktop window). Never click that window yourself. Do not say the task is done: ask the user to click Share; the keys go through after that.".into());
-        }
-    }
-    None
+    Err("KDE Wayland input control needs /dev/uinput access (add your user to the uinput group).".into())
 }
 
 pub fn real_foreground() -> isize {
@@ -701,13 +613,11 @@ pub fn observe() -> Result<View, String> {
                 }
             }
         }
-        let (sw, sh) = if kde_wayland::active() { kde_wayland::screen_size() } else { x11().map(|x| x.size()).unwrap_or((window[2].max(1920), window[3].max(1080))) };
+        let (sw, sh) = kde_wayland::screen_size();
         let mut note = if kde_wayland::active() && kde_wayland::uinput_available() {
             format!("KDE Plasma 6 Wayland (uinput {}, keymap {}): id actions and absolute x,y clicks/drags/scroll both work. Press Esc twice quickly to stop.", if wayland() { "active" } else { "ready" }, kde_wayland::keymap())
-        } else if x11().is_none() || wayland() {
-            "This is a Wayland desktop: click controls by id and type into fields by id. Clicks by x and y do not work here.".to_string()
         } else {
-            String::new()
+            "KDE Plasma 6 Wayland session or /dev/uinput access is required for pointer/keyboard control; click controls by id and type into fields by id.".to_string()
         };
         if behind && pick.is_some() {
             if !note.is_empty() {
@@ -716,7 +626,7 @@ pub fn observe() -> Result<View, String> {
             note.push_str("This window is behind LocalMaxxer, so keys do not reach it: use click and type with ids.");
         }
         if pick.is_none() && frames.is_empty() {
-            return Err("No apps are sharing their controls. Make sure accessibility is on (it is on by default in GNOME and KDE), then open the app again.".into());
+            return Err("No apps are sharing their controls. Make sure accessibility is enabled in KDE Plasma, then open the app again.".into());
         }
         Ok(View { title, items, windows, screen: (sw, sh), origin: (0, 0), window, note })
     })
@@ -807,12 +717,6 @@ pub fn press(it: &Item) -> bool {
     with_bus(|b| do_action(b, &a, &["click", "press", "activate", "jump", "toggle", "open"], true)).unwrap_or(false)
 }
 
-fn activate_focused() -> bool {
-    let Some(it) = super::focused_item().filter(|i| i.role == "field") else { return false };
-    let Some(a) = acc_of(&it) else { return false };
-    with_bus(|b| do_action(b, &a, &["activate"], false)).unwrap_or(false)
-}
-
 pub fn insert(it: &Item, text: &str) -> bool {
     let Some(a) = acc_of(it) else { return false };
     with_bus(|b| {
@@ -834,271 +738,27 @@ pub fn insert(it: &Item, text: &str) -> bool {
     .unwrap_or(false)
 }
 
-type XOpen = unsafe extern "C" fn(*const i8) -> *mut c_void;
-type XFakeKey = unsafe extern "C" fn(*mut c_void, u32, i32, u64) -> i32;
-type XFakeButton = unsafe extern "C" fn(*mut c_void, u32, i32, u64) -> i32;
-type XFakeMotion = unsafe extern "C" fn(*mut c_void, i32, i32, i32, u64) -> i32;
-type XFlush = unsafe extern "C" fn(*mut c_void) -> i32;
-type XSync = unsafe extern "C" fn(*mut c_void, i32) -> i32;
-type XKeysymToKeycode = unsafe extern "C" fn(*mut c_void, u64) -> u8;
-type XQueryKeymap = unsafe extern "C" fn(*mut c_void, *mut u8) -> i32;
-type XScreenSize = unsafe extern "C" fn(*mut c_void, i32) -> i32;
-type XDefaultScreen = unsafe extern "C" fn(*mut c_void) -> i32;
-type XGetKeyboardMapping = unsafe extern "C" fn(*mut c_void, u8, i32, *mut i32) -> *mut u64;
-type XChangeKeyboardMapping = unsafe extern "C" fn(*mut c_void, i32, i32, *const u64, i32) -> i32;
-type XFree = unsafe extern "C" fn(*mut c_void) -> i32;
-type XInitThreads = unsafe extern "C" fn() -> i32;
-
-struct X {
-    d: usize,
-    key: XFakeKey,
-    button: XFakeButton,
-    motion: XFakeMotion,
-    flush: XFlush,
-    sync: XSync,
-    kc: XKeysymToKeycode,
-    keymap: XQueryKeymap,
-    width: XScreenSize,
-    height: XScreenSize,
-    screen: XDefaultScreen,
-    getmap: XGetKeyboardMapping,
-    setmap: XChangeKeyboardMapping,
-    free: XFree,
-}
-
-unsafe impl Send for X {}
-unsafe impl Sync for X {}
-
-static XL: OnceLock<Option<X>> = OnceLock::new();
-static XLOCK: Mutex<()> = Mutex::new(());
-
-fn sym<T: Copy>(h: *mut c_void, n: &str) -> Option<T> {
-    let c = CString::new(n).ok()?;
-    let p = unsafe { dlsym(h, c.as_ptr()) };
-    if p.is_null() {
-        None
-    } else {
-        Some(unsafe { std::mem::transmute_copy::<*mut c_void, T>(&p) })
-    }
-}
-
-fn x11() -> Option<&'static X> {
-    XL.get_or_init(|| unsafe {
-        if std::env::var("DISPLAY").is_err() {
-            return None;
-        }
-        let x = dlopen(c"libX11.so.6".as_ptr(), 2);
-        let t = dlopen(c"libXtst.so.6".as_ptr(), 2);
-        if x.is_null() || t.is_null() {
-            return None;
-        }
-        if let Some(init) = sym::<XInitThreads>(x, "XInitThreads") {
-            init();
-        }
-        let open: XOpen = sym(x, "XOpenDisplay")?;
-        let d = open(std::ptr::null());
-        if d.is_null() {
-            return None;
-        }
-        Some(X {
-            d: d as usize,
-            key: sym(t, "XTestFakeKeyEvent")?,
-            button: sym(t, "XTestFakeButtonEvent")?,
-            motion: sym(t, "XTestFakeMotionEvent")?,
-            flush: sym(x, "XFlush")?,
-            sync: sym(x, "XSync")?,
-            kc: sym(x, "XKeysymToKeycode")?,
-            keymap: sym(x, "XQueryKeymap")?,
-            width: sym(x, "XDisplayWidth")?,
-            height: sym(x, "XDisplayHeight")?,
-            screen: sym(x, "XDefaultScreen")?,
-            getmap: sym(x, "XGetKeyboardMapping")?,
-            setmap: sym(x, "XChangeKeyboardMapping")?,
-            free: sym(x, "XFree")?,
-        })
-    })
-    .as_ref()
-}
-
-impl X {
-    fn dp(&self) -> *mut c_void {
-        self.d as *mut c_void
-    }
-    fn size(&self) -> (i32, i32) {
-        let _g = XLOCK.lock();
-        unsafe {
-            let s = (self.screen)(self.dp());
-            ((self.width)(self.dp(), s), (self.height)(self.dp(), s))
-        }
-    }
-    fn code(&self, sym: u64) -> u8 {
-        unsafe { (self.kc)(self.dp(), sym) }
-    }
-    fn tap(&self, code: u8, down: bool) {
-        unsafe {
-            (self.key)(self.dp(), code as u32, down as i32, 0);
-            (self.flush)(self.dp());
-        }
-    }
-    fn needs_shift(&self, code: u8, sym: u64) -> Option<bool> {
-        unsafe {
-            let mut per = 0i32;
-            let m = (self.getmap)(self.dp(), code, 1, &mut per);
-            if m.is_null() {
-                return None;
-            }
-            let syms = std::slice::from_raw_parts(m, per.max(0) as usize);
-            let r = if syms.first() == Some(&sym) { Some(false) } else if syms.get(1) == Some(&sym) { Some(true) } else { None };
-            (self.free)(m as *mut c_void);
-            r
-        }
-    }
-    fn spare(&self) -> Option<u8> {
-        unsafe {
-            for code in (8u8..=254).rev() {
-                let mut per = 0i32;
-                let m = (self.getmap)(self.dp(), code, 1, &mut per);
-                if m.is_null() {
-                    continue;
-                }
-                let empty = std::slice::from_raw_parts(m, per.max(0) as usize).iter().all(|s| *s == 0);
-                (self.free)(m as *mut c_void);
-                if empty {
-                    return Some(code);
-                }
-            }
-        }
-        None
-    }
-    fn type_sym(&self, sym: u64) {
-        let shift = self.code(0xffe1);
-        let code = self.code(sym);
-        if code != 0 {
-            let up = self.needs_shift(code, sym).unwrap_or(false);
-            if up {
-                self.tap(shift, true);
-            }
-            self.tap(code, true);
-            self.tap(code, false);
-            if up {
-                self.tap(shift, false);
-            }
-            return;
-        }
-        if let Some(spare) = self.spare() {
-            unsafe {
-                (self.setmap)(self.dp(), spare as i32, 1, [sym, sym].as_ptr(), 1);
-                (self.sync)(self.dp(), 0);
-            }
-            std::thread::sleep(Duration::from_millis(15));
-            self.tap(spare, true);
-            self.tap(spare, false);
-            std::thread::sleep(Duration::from_millis(15));
-            unsafe {
-                (self.setmap)(self.dp(), spare as i32, 1, [0u64, 0].as_ptr(), 1);
-                (self.sync)(self.dp(), 0);
-            }
-        }
-    }
-    fn esc_down(&self) -> bool {
-        let _g = XLOCK.lock();
-        let code = self.code(0xff1b) as usize;
-        let mut keys = [0u8; 32];
-        unsafe { (self.keymap)(self.dp(), keys.as_mut_ptr()) };
-        code > 0 && keys[code / 8] & (1 << (code % 8)) != 0
-    }
-}
-
 pub fn move_to(x: i32, y: i32) {
     if kde_wayland::active() {
         kde_wayland::move_to(x, y);
-        return;
-    }
-    if wayland() {
-        return;
-    }
-    if let Some(xl) = x11() {
-        let _g = XLOCK.lock();
-        unsafe {
-            (xl.motion)(xl.dp(), -1, x, y, 0);
-            (xl.flush)(xl.dp());
-        }
-    }
-}
-
-fn button(b: u32, down: bool) {
-    if let Some(xl) = x11() {
-        let _g = XLOCK.lock();
-        unsafe {
-            (xl.button)(xl.dp(), b, down as i32, 0);
-            (xl.flush)(xl.dp());
-        }
     }
 }
 
 pub fn click(x: i32, y: i32, which: &str, count: u32) {
     if kde_wayland::active() {
         kde_wayland::click(x, y, which, count);
-        return;
-    }
-    if wayland() {
-        return;
-    }
-    move_to(x, y);
-    std::thread::sleep(Duration::from_millis(50));
-    let b = match which {
-        "right" => 3,
-        "middle" => 2,
-        _ => 1,
-    };
-    for _ in 0..count.max(1) {
-        button(b, true);
-        button(b, false);
-        std::thread::sleep(Duration::from_millis(60));
     }
 }
 
 pub fn drag(a: (i32, i32), b: (i32, i32)) {
     if kde_wayland::active() {
         kde_wayland::drag(a, b);
-        return;
     }
-    if wayland() {
-        return;
-    }
-    move_to(a.0, a.1);
-    std::thread::sleep(Duration::from_millis(60));
-    button(1, true);
-    std::thread::sleep(Duration::from_millis(60));
-    let steps = ((((b.0 - a.0).pow(2) + (b.1 - a.1).pow(2)) as f32).sqrt() / 12.0).clamp(10.0, 80.0) as i32;
-    for s in 1..=steps {
-        let k = s as f32 / steps as f32;
-        move_to(a.0 + ((b.0 - a.0) as f32 * k) as i32, a.1 + ((b.1 - a.1) as f32 * k) as i32);
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    button(1, false);
 }
 
 pub fn wheel(x: i32, y: i32, amount: i32) {
     if kde_wayland::active() {
         kde_wayland::wheel(x, y, amount);
-        return;
-    }
-    if wayland() {
-        let k = if amount > 0 { 0xff56 } else { 0xff55 };
-        for _ in 0..(amount.unsigned_abs() / 3).clamp(1, 10) {
-            chord(&[k]);
-            std::thread::sleep(Duration::from_millis(40));
-        }
-        return;
-    }
-    move_to(x, y);
-    std::thread::sleep(Duration::from_millis(30));
-    let b = if amount > 0 { 5 } else { 4 };
-    for _ in 0..amount.unsigned_abs().min(30) {
-        button(b, true);
-        button(b, false);
-        std::thread::sleep(Duration::from_millis(12));
     }
 }
 
@@ -1112,33 +772,7 @@ pub fn type_text(s: &str) {
         let _ = kde_wayland::type_text(s, super::in_terminal_pub());
         return;
     }
-    if !front_is_target() {
-        return;
-    }
-    if let Some(xl) = x11() {
-        for ch in s.chars() {
-            if STOP.load(Ordering::Relaxed) {
-                return;
-            }
-            if ch == '\r' {
-                continue;
-            }
-            let sym: u64 = match ch {
-                '\n' => 0xff0d,
-                '\t' => 0xff09,
-                c if (' '..='~').contains(&c) || ('\u{a0}'..='\u{ff}').contains(&c) => c as u64,
-                c => 0x0100_0000 + c as u64,
-            };
-            {
-                let _g = XLOCK.lock();
-                xl.type_sym(sym);
-            }
-            std::thread::sleep(Duration::from_millis(6));
-        }
-        return;
-    }
-    let focused: Option<Item> = super::focused_item();
-    if let Some(it) = focused {
+    if let Some(it) = super::focused_item() {
         insert(&it, s);
     }
 }
@@ -1190,33 +824,6 @@ pub fn vk_of(name: &str) -> Option<Key> {
 pub fn chord(keys: &[Key]) {
     if kde_wayland::active() && kde_wayland::uinput_available() {
         let _ = kde_wayland::chord(keys);
-        return;
-    }
-    let Some(xl) = x11() else { return };
-    if !front_is_target() {
-        if keys == [0xff0d] {
-            activate_focused();
-        }
-        return;
-    }
-    SENT_KEYS.store(true, Ordering::SeqCst);
-    let esc = keys.contains(&0xff1b);
-    if esc {
-        INJECTING.store(true, Ordering::SeqCst);
-    }
-    {
-        let _g = XLOCK.lock();
-        let codes: Vec<u8> = keys.iter().map(|k| xl.code(*k as u64)).filter(|c| *c != 0).collect();
-        for c in &codes {
-            xl.tap(*c, true);
-        }
-        for c in codes.iter().rev() {
-            xl.tap(*c, false);
-        }
-    }
-    if esc {
-        std::thread::sleep(Duration::from_millis(120));
-        INJECTING.store(false, Ordering::SeqCst);
     }
 }
 
@@ -1232,7 +839,6 @@ fn desktop_dirs() -> Vec<std::path::PathBuf> {
         v.push(std::path::Path::new(d).join("applications"));
     }
     v.push("/var/lib/flatpak/exports/share/applications".into());
-    v.push("/var/lib/snapd/desktop/applications".into());
     v
 }
 
@@ -1331,29 +937,6 @@ fn close_button(b: &mut Bus, w: &Acc) -> Option<Acc> {
     best.map(|bb| bb.1)
 }
 
-fn apparmor_label() -> String {
-    match std::fs::read_to_string("/proc/self/attr/apparmor/current") {
-        Ok(l) => l,
-        Err(_) if std::fs::read_to_string("/sys/module/apparmor/parameters/enabled").map(|v| v.trim() == "Y").unwrap_or(false) => std::fs::read_to_string("/proc/self/attr/current").unwrap_or_default(),
-        Err(_) => String::new(),
-    }
-    .trim_matches(|c: char| c == '\0' || c.is_whitespace())
-    .to_string()
-}
-
-pub fn sandboxed(what: &str, site: bool) -> bool {
-    let label = apparmor_label();
-    if label == "unconfined" || label.is_empty() {
-        return false;
-    }
-    let snaps = std::path::Path::new("/var/lib/snapd/desktop/applications");
-    if site {
-        let id = std::process::Command::new("xdg-settings").args(["get", "default-web-browser"]).output().ok().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
-        return !id.is_empty() && snaps.join(&id).is_file();
-    }
-    aliases(&what.trim().to_lowercase()).iter().find_map(|w| find_app(w)).map(|(p, _)| p.starts_with(snaps)).unwrap_or(false)
-}
-
 pub fn focus(title: &str) -> Result<String, String> {
     if kde_wayland::active() {
         if let Ok(label) = kde_wayland::kwin_focus(title) {
@@ -1388,7 +971,7 @@ pub fn close(title: &str) -> Result<(String, bool), String> {
     })
     .unwrap_or(false);
     if !pressed {
-        if !active || x11().is_none() {
+        if !active || !kde_wayland::active() || !kde_wayland::uinput_available() {
             return Err(format!("\"{label}\" has no Close button PC Maxxer can press, and it is not the window in front, so Alt+F4 would close another app. Ask the user to close it."));
         }
         *lock(&TARGET) = Some(acc.clone());
@@ -1419,23 +1002,8 @@ pub fn close(title: &str) -> Result<(String, bool), String> {
 
 pub fn start_hook() {
     if kde_wayland::active() {
-        if kde_wayland::start_evdev_hook() {
-            return;
-        }
+        let _ = kde_wayland::start_evdev_hook();
     }
-    std::thread::spawn(|| loop {
-        std::thread::sleep(Duration::from_millis(40));
-        if !ARMED.load(Ordering::Relaxed) || INJECTING.load(Ordering::Relaxed) {
-            continue;
-        }
-        if let Some(xl) = x11() {
-            if xl.esc_down() {
-                STOP.store(true, Ordering::SeqCst);
-            }
-        } else {
-            return;
-        }
-    });
 }
 
 pub fn post_hook(on: bool) {

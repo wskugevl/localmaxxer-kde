@@ -14,16 +14,7 @@ extern "C" {
     fn sysconf(name: c_int) -> c_long;
     fn dlopen(name: *const c_char, flags: c_int) -> *mut c_void;
     fn dlsym(handle: *mut c_void, name: *const c_char) -> *mut c_void;
-}
-
-#[cfg(target_os = "linux")]
-extern "C" {
     fn syscall(num: c_long, ...) -> c_long;
-}
-
-#[cfg(target_os = "macos")]
-extern "C" {
-    fn sysctlbyname(name: *const c_char, old: *mut c_void, oldlen: *mut usize, new: *mut c_void, newlen: usize) -> c_int;
 }
 
 const PROT_READ: c_int = 1;
@@ -32,9 +23,6 @@ const MADV_RANDOM: c_int = 1;
 const MADV_WILLNEED: c_int = 3;
 const MADV_DONTNEED: c_int = 4;
 const RTLD_NOW: c_int = 2;
-#[cfg(target_os = "macos")]
-const SC_PAGESIZE: c_int = 29;
-#[cfg(not(target_os = "macos"))]
 const SC_PAGESIZE: c_int = 30;
 
 pub struct MappedFile {
@@ -135,7 +123,6 @@ pub fn below_normal_process() {
 
 pub struct PerfHold(Option<std::process::Child>);
 
-#[cfg(target_os = "linux")]
 pub fn perf_hold() -> PerfHold {
     use std::process::{Command, Stdio};
     if std::env::var("LMX_NOPERF").is_ok() {
@@ -151,11 +138,6 @@ pub fn perf_hold() -> PerfHold {
     PerfHold(child)
 }
 
-#[cfg(not(target_os = "linux"))]
-pub fn perf_hold() -> PerfHold {
-    PerfHold(None)
-}
-
 impl Drop for PerfHold {
     fn drop(&mut self) {
         if let Some(mut c) = self.0.take() {
@@ -167,21 +149,12 @@ impl Drop for PerfHold {
     }
 }
 
-#[cfg(target_os = "linux")]
 pub fn background_priority() {
     unsafe {
         setpriority(0, 0, 15);
-        syscall(if cfg!(target_arch = "aarch64") { 30 } else { 251 }, 1 as c_int, 0 as c_int, ((2 << 13) | 7) as c_int);
+        syscall(251, 1 as c_int, 0 as c_int, ((2 << 13) | 7) as c_int);
     }
 }
-
-#[cfg(target_os = "macos")]
-pub fn background_priority() {
-    unsafe { setpriority(3, 0, 0x1000) };
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-pub fn background_priority() {}
 
 fn rusage() -> Option<[c_long; 18]> {
     let mut r = [0 as c_long; 18];
@@ -192,35 +165,16 @@ pub fn page_faults() -> u64 {
     rusage().map(|r| (r[8] + r[9]) as u64).unwrap_or(0)
 }
 
-#[cfg(target_os = "linux")]
 fn proc_kb(file: &str, key: &str) -> Option<u64> {
     let s = std::fs::read_to_string(file).ok()?;
     let line = s.lines().find(|l| l.starts_with(key))?;
     line[key.len()..].trim().trim_end_matches("kB").trim().parse::<u64>().ok().map(|k| k * 1024)
 }
 
-#[cfg(target_os = "linux")]
 pub fn process_memory() -> Option<(u64, u64)> {
     let rss = proc_kb("/proc/self/status", "VmRSS:")?;
     let anon = proc_kb("/proc/self/status", "RssAnon:").unwrap_or(rss);
     Some((rss, anon))
-}
-
-#[cfg(target_os = "macos")]
-pub fn process_memory() -> Option<(u64, u64)> {
-    extern "C" {
-        fn proc_pid_rusage(pid: c_int, flavor: c_int, buffer: *mut c_void) -> c_int;
-    }
-    let mut r = [0u64; 64];
-    let ok = unsafe { proc_pid_rusage(std::process::id() as c_int, 2, r.as_mut_ptr() as *mut c_void) } == 0;
-    ok.then_some((r[8], r[9]))
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-pub fn process_memory() -> Option<(u64, u64)> {
-    let r = rusage()?;
-    let peak = r[4] as u64;
-    Some((peak, peak))
 }
 
 pub struct MemStatus {
@@ -228,7 +182,6 @@ pub struct MemStatus {
     pub avail: u64,
 }
 
-#[cfg(target_os = "linux")]
 pub fn memory_status() -> Option<MemStatus> {
     let total = proc_kb("/proc/meminfo", "MemTotal:")?;
     let avail = proc_kb("/proc/meminfo", "MemAvailable:").or_else(|| proc_kb("/proc/meminfo", "MemFree:"))?;
@@ -236,7 +189,6 @@ pub fn memory_status() -> Option<MemStatus> {
     Some(MemStatus { total, avail: avail.saturating_sub(mapped) })
 }
 
-#[cfg(target_os = "linux")]
 pub fn installed_memory() -> Option<u64> {
     let dir = std::path::Path::new("/sys/devices/system/memory");
     let block = u64::from_str_radix(std::fs::read_to_string(dir.join("block_size_bytes")).ok()?.trim(), 16).ok()?;
@@ -247,54 +199,6 @@ pub fn installed_memory() -> Option<u64> {
         .filter(|e| std::fs::read_to_string(e.path().join("online")).map(|s| s.trim() == "1").unwrap_or(false))
         .count() as u64;
     (online > 0).then_some(online * block)
-}
-
-#[cfg(not(target_os = "linux"))]
-pub fn installed_memory() -> Option<u64> {
-    None
-}
-
-#[cfg(target_os = "macos")]
-fn sysctl_u64(name: &str) -> Option<u64> {
-    let key = std::ffi::CString::new(name).ok()?;
-    let mut buf = [0u8; 8];
-    let mut len = buf.len();
-    if unsafe { sysctlbyname(key.as_ptr(), buf.as_mut_ptr() as *mut c_void, &mut len, std::ptr::null_mut(), 0) } != 0 {
-        return None;
-    }
-    Some(match len {
-        4 => u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) as u64,
-        8 => u64::from_le_bytes(buf),
-        _ => return None,
-    })
-}
-
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-pub fn cpu_brand() -> Option<String> {
-    let mut buf = [0u8; 128];
-    let mut len = buf.len();
-    if unsafe { sysctlbyname(c"machdep.cpu.brand_string".as_ptr(), buf.as_mut_ptr() as *mut c_void, &mut len, std::ptr::null_mut(), 0) } != 0 {
-        return None;
-    }
-    let s = String::from_utf8_lossy(&buf[..len.min(buf.len())]).trim_matches(char::from(0)).trim().to_string();
-    (!s.is_empty()).then_some(s)
-}
-
-#[cfg(all(not(target_os = "macos"), target_arch = "aarch64"))]
-pub fn cpu_brand() -> Option<String> {
-    None
-}
-
-#[cfg(target_os = "macos")]
-pub fn memory_status() -> Option<MemStatus> {
-    let total = sysctl_u64("hw.memsize")?;
-    let level = sysctl_u64("kern.memorystatus_level").unwrap_or(50).min(100);
-    Some(MemStatus { total, avail: total / 100 * level })
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-pub fn memory_status() -> Option<MemStatus> {
-    None
 }
 
 #[derive(Default, Clone)]
@@ -308,7 +212,6 @@ pub struct CpuTopology {
     pub l3_bytes_total: u64,
 }
 
-#[cfg(target_os = "linux")]
 fn cpu_list_len(s: &str) -> u32 {
     s.trim()
         .split(',')
@@ -320,14 +223,12 @@ fn cpu_list_len(s: &str) -> u32 {
         .sum()
 }
 
-#[cfg(target_os = "linux")]
 fn cache_bytes(s: &str) -> u64 {
     let s = s.trim();
     let (n, mul) = if let Some(k) = s.strip_suffix('K') { (k, 1024) } else if let Some(m) = s.strip_suffix('M') { (m, 1 << 20) } else { (s, 1) };
     n.parse::<u64>().unwrap_or(0) * mul
 }
 
-#[cfg(target_os = "linux")]
 pub fn cpu_topology() -> Option<CpuTopology> {
     use std::collections::HashSet;
     let rd = |p: String| std::fs::read_to_string(p).ok();
@@ -363,28 +264,6 @@ pub fn cpu_topology() -> Option<CpuTopology> {
     t.efficiency_cores = atoms.min(t.physical_cores);
     t.perf_cores = (t.physical_cores - t.efficiency_cores).max(1);
     Some(t)
-}
-
-#[cfg(target_os = "macos")]
-pub fn cpu_topology() -> Option<CpuTopology> {
-    let physical = sysctl_u64("hw.physicalcpu")? as u32;
-    let logical = sysctl_u64("hw.logicalcpu").unwrap_or(physical as u64) as u32;
-    let perf = sysctl_u64("hw.perflevel0.physicalcpu").map(|v| v as u32).unwrap_or(physical);
-    Some(CpuTopology {
-        physical_cores: physical,
-        logical_processors: logical,
-        perf_cores: perf.min(physical).max(1),
-        efficiency_cores: physical.saturating_sub(perf),
-        smt: logical > physical,
-        l2_bytes_total: sysctl_u64("hw.perflevel0.l2cachesize").or_else(|| sysctl_u64("hw.l2cachesize")).unwrap_or(0),
-        l3_bytes_total: sysctl_u64("hw.l3cachesize").unwrap_or(0),
-    })
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-pub fn cpu_topology() -> Option<CpuTopology> {
-    let n = std::thread::available_parallelism().map(|n| n.get() as u32).ok()?;
-    Some(CpuTopology { physical_cores: n, logical_processors: n, perf_cores: n, ..Default::default() })
 }
 
 #[derive(Clone, Debug)]
@@ -486,36 +365,12 @@ pub fn unicode_category(c: char) -> i8 {
 }
 
 pub fn vulkan_get_instance_proc_addr() -> Option<*mut c_void> {
-    use std::os::unix::ffi::OsStrExt;
-    #[cfg(target_os = "macos")]
-    {
-        static ONCE: std::sync::Once = std::sync::Once::new();
-        ONCE.call_once(|| {
-            for (k, v) in [("MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS", "0"), ("MVK_CONFIG_LOG_LEVEL", "1")] {
-                if std::env::var_os(k).is_none() {
-                    std::env::set_var(k, v);
-                }
-            }
-        });
-    }
-    let names: &[&str] = if cfg!(target_os = "macos") { &["libvulkan.1.dylib", "libvulkan.dylib", "libMoltenVK.dylib"] } else { &["libvulkan.so.1", "libvulkan.so"] };
-    let mut dirs: Vec<std::path::PathBuf> = Vec::new();
-    if cfg!(target_os = "macos") {
-        if let Some(d) = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf())) {
-            dirs.push(d);
-        }
-        dirs.push("/opt/homebrew/lib".into());
-        dirs.push("/usr/local/lib".into());
-    }
-    let mut tries: Vec<Vec<u8>> = dirs.iter().flat_map(|d| names.iter().map(move |n| d.join(n).as_os_str().as_bytes().to_vec())).filter(|p| std::path::Path::new(std::ffi::OsStr::from_bytes(p)).exists()).collect();
-    tries.extend(names.iter().map(|n| n.as_bytes().to_vec()));
-    for mut n in tries {
-        n.push(0);
-        let h = unsafe { dlopen(n.as_ptr() as *const c_char, RTLD_NOW) };
+    for n in [c"libvulkan.so.1", c"libvulkan.so"] {
+        let h = unsafe { dlopen(n.as_ptr(), RTLD_NOW) };
         if h.is_null() {
             continue;
         }
-        let f = unsafe { dlsym(h, b"vkGetInstanceProcAddr\0".as_ptr() as *const c_char) };
+        let f = unsafe { dlsym(h, c"vkGetInstanceProcAddr".as_ptr()) };
         if !f.is_null() {
             return Some(f);
         }
@@ -524,18 +379,11 @@ pub fn vulkan_get_instance_proc_addr() -> Option<*mut c_void> {
 }
 
 const DIRECT_PAGE: usize = 4096;
-#[cfg(target_os = "linux")]
-const DIRECT: i32 = if cfg!(any(target_arch = "aarch64", target_arch = "arm")) { 0x10000 } else { 0x4000 };
+const DIRECT: i32 = 0x4000;
 
-#[cfg(target_os = "linux")]
 pub fn open_raw(path: &std::path::Path) -> std::io::Result<std::fs::File> {
     use std::os::unix::fs::OpenOptionsExt;
     std::fs::OpenOptions::new().read(true).custom_flags(DIRECT).open(path).or_else(|_| std::fs::File::open(path))
-}
-
-#[cfg(not(target_os = "linux"))]
-pub fn open_raw(path: &std::path::Path) -> std::io::Result<std::fs::File> {
-    std::fs::File::open(path)
 }
 
 pub fn open_wide(path: &std::path::Path) -> std::io::Result<std::fs::File> {

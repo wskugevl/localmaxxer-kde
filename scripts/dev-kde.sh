@@ -53,9 +53,7 @@ if [ -z "$ELECTRON_BIN" ]; then
 fi
 
 OZONE_FLAGS=()
-if [ "${LMX_OZONE:-}" = "x11" ]; then
-  OZONE_FLAGS=(--ozone-platform=x11)
-elif [ -n "${WAYLAND_DISPLAY:-}" ]; then
+if [ -n "${WAYLAND_DISPLAY:-}" ]; then
   OZONE_FLAGS=(--ozone-platform-hint=auto --enable-transparent-visuals)
 fi
 

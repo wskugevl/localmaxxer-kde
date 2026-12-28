@@ -1,4 +1,4 @@
-import { app, BrowserWindow, clipboard, ClipboardItem, dialog, ipcMain, Menu, nativeImage, powerSaveBlocker, protocol, session, shell, systemPreferences } from 'electron';
+import { app, BrowserWindow, clipboard, ClipboardItem, dialog, ipcMain, Menu, nativeImage, powerSaveBlocker, protocol, session, shell } from 'electron';
 import { readAttachment } from './attach.js';
 import { UpdateInfo, checkUpdate, installUpdate, version } from './update.js';
 import * as crypto from 'node:crypto';
@@ -169,9 +169,7 @@ function saveSettings(s: Settings): void {
     const file = settingsFile();
     fsSync.mkdirSync(path.dirname(file), { recursive: true });
     fsSync.writeFileSync(file, JSON.stringify(s, null, 2), { mode: 0o600 });
-    if (process.platform !== 'win32') {
-      try { fsSync.chmodSync(file, 0o600); } catch {}
-    }
+    try { fsSync.chmodSync(file, 0o600); } catch {}
   } catch {
   }
 }
@@ -179,8 +177,6 @@ function saveSettings(s: Settings): void {
 function defaultModelsDir(): string {
   if (process.env.LMX_MODELS) return path.resolve(process.env.LMX_MODELS);
   if (!app.isPackaged) return path.resolve(__dirname, '..', '..', '..', 'models');
-  if (process.platform === 'win32') return path.join(process.env.LOCALAPPDATA ?? app.getPath('userData'), 'LocalMaxxer', 'models');
-  if (process.platform === 'darwin') return path.join(app.getPath('home'), 'Library', 'Application Support', 'LocalMaxxer', 'models');
   return path.join(process.env.XDG_DATA_HOME || path.join(app.getPath('home'), '.local', 'share'), 'LocalMaxxer', 'models');
 }
 
@@ -343,13 +339,7 @@ async function panic(): Promise<string[]> {
   const none = { files: [] as string[], empty: [] as string[] };
   const own = await Promise.race([downloads.ownFiles().catch(() => none), new Promise<typeof none>((r) => setTimeout(() => r(none), 5000))]);
   const job: WipeJob = { trees: [app.getPath('userData')], ...own };
-  if (process.platform === 'darwin' && app.isPackaged) {
-    const home = defaultModelsDir();
-    const old = settings.modelsDir ? await downloads.ownFiles(home).catch(() => none) : none;
-    job.files.push(...old.files);
-    job.empty.push(...old.empty, home, path.dirname(home));
-    job.keep = [home];
-  } else if (!settings.modelsDir && app.isPackaged) job.trees.push(defaultModelsDir());
+  if (!settings.modelsDir && app.isPackaged) job.trees.push(defaultModelsDir());
   const targets = [...job.trees, ...job.files];
   if (process.env.LMX_PANIC_DRYRUN) {
     console.log(`[panic] dry run, would erase:\n${targets.join('\n')}`);
@@ -383,7 +373,7 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 })();`;
   const payload = JSON.stringify({ pid: process.pid, vault: path.join(__dirname, 'vault.js'), exe: process.execPath, args: process.argv.slice(1) });
   const { spawn } = await import('node:child_process');
-  spawn(process.execPath, ['-e', helper, payload], { detached: true, stdio: 'ignore', windowsHide: true, env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' } }).unref();
+  spawn(process.execPath, ['-e', helper, payload], { detached: true, stdio: 'ignore', env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' } }).unref();
   setTimeout(() => app.exit(0), 300);
   return targets;
 }
@@ -419,7 +409,7 @@ async function runBrowserTool(m: { id: string; call: string; name: string; args?
 }
 function enginePath(): string {
   if (process.env.LMX_ENGINE) return process.env.LMX_ENGINE;
-  const exe = process.platform === 'win32' ? 'lmx-engine.exe' : 'lmx-engine';
+  const exe = 'lmx-engine';
   return app.isPackaged
     ? path.join(process.resourcesPath, 'engine', exe)
     : path.resolve(__dirname, '..', '..', '..', 'engine', 'target', 'release', exe);
@@ -458,9 +448,8 @@ async function serveUI(request: Request): Promise<Response> {
 }
 
 function createWindow(): void {
-  const mac = process.platform === 'darwin';
   const first = themeColors();
-  const iconFile = ['icon.ico', 'icon.png'].map((n) => path.resolve(__dirname, '..', '..', 'assets', n)).find((p) => fsSync.existsSync(p) && (process.platform === 'win32' || p.endsWith('.png')));
+  const iconFile = path.resolve(__dirname, '..', '..', 'assets', 'icon.png');
   win = new BrowserWindow({
     width: 1320,
     height: 860,
@@ -468,10 +457,10 @@ function createWindow(): void {
     minHeight: 660,
     show: false,
     title: 'LocalMaxxer',
-    ...(iconFile ? { icon: iconFile } : {}),
+    ...(fsSync.existsSync(iconFile) ? { icon: iconFile } : {}),
     backgroundColor: first.back,
-    titleBarStyle: mac ? 'hiddenInset' : 'hidden',
-    ...(mac ? { trafficLightPosition: { x: 14, y: 13 } } : { titleBarOverlay: { color: first.bar, symbolColor: first.symbols, height: BAR_HEIGHT } }),
+    titleBarStyle: 'hidden',
+    titleBarOverlay: { color: first.bar, symbolColor: first.symbols, height: BAR_HEIGHT },
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       additionalArguments: [...(process.env.LMX_DEMO === '1' ? ['--lmx-demo'] : []), ...(process.env.LMX_ONBOARD === '1' ? ['--lmx-onboard'] : [])],
@@ -615,7 +604,6 @@ function startEngine(): void {
 }
 
 app.setName('LocalMaxxer');
-if (process.platform === 'win32') app.setAppUserModelId('LocalMaxxer');
 configureWaylandSwitches(app);
 app.commandLine.appendSwitch('disable-features', 'MediaRouter,DialMediaRouteProvider,CastMediaRouteProvider,WebRtcHideLocalIpsWithMdns,GlobalMediaControls');
 app.commandLine.appendSwitch('force-webrtc-ip-handling-policy', 'disable_non_proxied_udp');
@@ -843,7 +831,7 @@ ipcMain.handle('lmx:videoPrefs', (e, p: unknown) => {
       if (!fromOurUI(e.senderFrame?.url) || !win || !colors || typeof colors !== 'object') return false;
       const { bar, symbols, back } = colors as Record<string, unknown>;
       if (!isColor(bar) || !isColor(symbols) || !isColor(back)) return false;
-      if (process.platform !== 'darwin') win.setTitleBarOverlay({ color: bar, symbolColor: symbols, height: BAR_HEIGHT });
+      win.setTitleBarOverlay({ color: bar, symbolColor: symbols, height: BAR_HEIGHT });
       win.setBackgroundColor(back);
       return true;
     });
@@ -1035,39 +1023,6 @@ ipcMain.handle('lmx:videoPrefs', (e, p: unknown) => {
       if (!fromOurUI(e.senderFrame?.url) || typeof p !== 'string' || !fsSync.existsSync(p)) return false;
       shell.showItemInFolder(p);
       return true;
-    });
-
-    ipcMain.handle('lmx:pcPermission', (e) => {
-      if (!fromOurUI(e.senderFrame?.url)) return null;
-      const mac = process.platform === 'darwin';
-      return {
-        platform: process.platform,
-        accessibility: mac ? systemPreferences.isTrustedAccessibilityClient(false) : true,
-        microphone: mac ? systemPreferences.getMediaAccessStatus('microphone') : 'granted',
-        wayland: process.platform === 'linux' && (process.env.XDG_SESSION_TYPE === 'wayland' || (!!process.env.WAYLAND_DISPLAY && !process.env.DISPLAY)),
-      };
-    });
-
-    ipcMain.handle('lmx:pcPermissionAsk', async (e, kind: unknown) => {
-      if (!fromOurUI(e.senderFrame?.url) || process.platform !== 'darwin') return false;
-      const pane = (p: string) => void shell.openExternal(`x-apple.systempreferences:com.apple.preference.security?${p}`);
-      if (kind === 'accessibility') {
-        const ok = systemPreferences.isTrustedAccessibilityClient(true);
-        if (!ok) pane('Privacy_Accessibility');
-        return ok;
-      }
-      if (kind === 'microphone') {
-        if (['denied', 'restricted'].includes(systemPreferences.getMediaAccessStatus('microphone'))) {
-          pane('Privacy_Microphone');
-          return false;
-        }
-        return systemPreferences.askForMediaAccess('microphone');
-      }
-      if (kind === 'input') {
-        pane('Privacy_ListenEvent');
-        return true;
-      }
-      return false;
     });
 
     ipcMain.handle('lmx:wakeWordStatus', (e) => (fromOurUI(e.senderFrame?.url) ? wakeWord.status() : null));

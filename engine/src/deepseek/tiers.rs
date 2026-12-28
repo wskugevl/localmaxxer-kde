@@ -88,7 +88,6 @@ impl Tiers {
         let total: usize = sp.iter().map(|s| s.1).sum();
         let heap = || buf.filter(|b| b.cap >= total).unwrap_or_else(|| Aligned::new(total));
         let (mut buf, seat) = match self.loft.as_ref().and_then(|l| l.take(total)) {
-            Some(b) if cfg!(windows) => (b, None),
             b => (heap(), b),
         };
         let mut at = [0; 3];

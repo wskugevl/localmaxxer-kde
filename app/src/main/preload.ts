@@ -62,8 +62,6 @@ contextBridge.exposeInMainWorld('lmx', {
   openLink: (url: string): Promise<boolean> => ipcRenderer.invoke('lmx:openLink', url),
   openMediaDir: (kind: 'videos' | 'images'): Promise<boolean> => ipcRenderer.invoke('lmx:openMediaDir', kind),
   pcVoice: (cfg: unknown): Promise<boolean> => ipcRenderer.invoke('lmx:pcVoice', cfg),
-  pcPermission: (): Promise<unknown> => ipcRenderer.invoke('lmx:pcPermission'),
-  pcPermissionAsk: (kind: string): Promise<boolean> => ipcRenderer.invoke('lmx:pcPermissionAsk', kind),
   wakeWordStatus: (): Promise<unknown> => ipcRenderer.invoke('lmx:wakeWordStatus'),
   wakeWordConfig: (patch?: unknown): Promise<unknown> => ipcRenderer.invoke('lmx:wakeWordConfig', patch ?? null),
   wakeWordCheck: (): Promise<unknown> => ipcRenderer.invoke('lmx:wakeWordCheck'),

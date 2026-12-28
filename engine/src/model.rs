@@ -382,7 +382,7 @@ impl Model {
     }
 
     pub fn prefetch_embed(&self, toks: &[u32]) {
-        if cfg!(windows) || toks.len() < 2 {
+        if toks.len() < 2 {
             return;
         }
         let w = self.w("token_embd.weight");
@@ -431,7 +431,7 @@ impl Model {
                 ((xv % c.ple_mod[g]) + c.ple_off[g]) as usize
             })
             .collect();
-        if !cfg!(windows) {
+        {
             let parts: Vec<&[u8]> = rows.iter().map(|&r| table.row(r)).collect();
             crate::os::prefetch(&parts);
         }
