@@ -1,96 +1,62 @@
-# LocalMaxxer KDE (`wskugevl/localmaxxer-kde`)
+# LocalMaxxer KDE — Architecture & Module Guide (`wskugevl/localmaxxer-kde`)
 
-A minimal, rebase-friendly fork of [LocalMaxxer](https://github.com/LocalMaxxer/LocalMaxxer) focused on **Linux / KDE Plasma 6 Wayland**, optional hands-free local wake word (`openWakeWord`), and an **OpenAI-compatible External API** backend (self-hosted local servers and cloud providers such as Google Gemini).
+Technical overview of the specialized **Linux `x86_64` · KDE Plasma 6 Wayland · AMD Radeon (Vulkan / Mesa RADV)** fork of [LocalMaxxer](https://github.com/LocalMaxxer/LocalMaxxer).
 
-> **Note:** Upstream LocalMaxxer files and build layout are kept as intact as possible, with new functionality isolated in dedicated modules and zero extra Cargo crates or npm packages.
+## Fork Scope
 
-## What's new compared to upstream LocalMaxxer
+This fork intentionally targets a single stack:
+- **OS / Architecture:** Linux `x86_64` (glibc ≥ 2.35, AVX2).
+- **Desktop:** KDE Plasma 6 Wayland (KWin D-Bus, AT-SPI2 accessibility, PipeWire ScreenCast portal, `spectacle`, `/dev/uinput`, `evdev`).
+- **GPU Backend:** AMD Radeon on Vulkan (**Mesa RADV**), keeping zero extra Cargo crates (`ash` only) and zero extra npm packages (native Node APIs only).
 
-| Area | Upstream LocalMaxxer | `localmaxxer-kde` |
-| --- | --- | --- |
-| **Wayland input** | X11 (`XTest`/`xdotool`) + AT-SPI2 | Native `/dev/uinput` absolute pointer + keyboard (auto-detected AZERTY FR / QWERTY US via `kxkbrc` / locale) + clipboard-preserving `wl-copy`/`wl-paste` Unicode typing |
-| **Safety kill-switch** | X11 / macOS | Physical `Esc × 2` (`< 0.8 s`) via `evdev` (ignoring virtual `LocalMaxxer*` devices) + blocks risky shortcuts (`ctrl+alt+f1..12`, `ctrl+alt+del`, `ctrl+alt+backspace`, `ctrl+alt+esc`, `super+l`, `ctrl+alt+l`) |
-| **Window control & capture** | `wmctrl` / X11 | KWin D-Bus (`/WindowsRunner` + `kglobalaccel`) + PipeWire portal (`kde-screencast-helper.py`) / `spectacle` screenshot capture |
-| **Electron overlay** | Forced `--ozone-platform=x11` | Native Ozone Wayland detection (`waylandOverlay.ts`), KWin-compatible overlay windows, native `-webkit-app-region: drag`, fullscreen glow disabled on Wayland |
-| **Wake word** | Not included | Optional local `openWakeWord` ONNX listener over PipeWire (`wakeword-helper.py`), auto-pausing mic when Voice overlay opens |
-| **External APIs** | Local engine only | OpenAI-compatible streaming adapter (`externalBackend.ts`) for **Self-hosted** servers (llama.cpp, LM Studio, vLLM, etc.), **Google Gemini**, or **Custom** endpoints — with vision, tool loops, reasoning (`<think>` / `reasoning_content`), `thought_signature` roundtrip, and strict local GPU VRAM exclusivity |
-| **Google Gemini quotas** | Not included | Optional client-side Free Tier rate-limit pacing (`googleRateLimits.ts`): rolling `RPM`/`TPM` windows, persistent daily `RPD` (resets midnight PT), HTTP `429` retry/block handling, model picker badges. Quotas vary by account and may change over time — toggle off for paid tiers. |
-| **Auto-updater safety** | Checks `LocalMaxxer/LocalMaxxer` | Points `updateRepo` to `wskugevl/localmaxxer-kde` so upstream releases never overwrite your KDE Wayland fork |
+Non-Linux backends, Apple/Metal shaders, ARM/NEON shims, X11/XTest input fallbacks, GNOME/Snap/AppArmor shims, and non-AMD vendor paths have been removed.
 
-## Requirements
+## Core Modules
 
-- **OS / Desktop:** Linux `x86_64` with **KDE Plasma 6 Wayland** (glibc ≥ 2.35, AVX2 CPU, Vulkan driver).
-- **Groups:** `uinput` (for `/dev/uinput`), `input` (for physical `Esc × 2` via `evdev`), plus `video`/`render`.
-- **Desktop tools:** `wl-clipboard` (`wl-copy`/`wl-paste`), `spectacle`, `kscreen-doctor`, `qdbus6` (or `qdbus`).
-- **Build tools (from source):** Rust (`cargo`), Node.js (≥ 18), `glslang`, `unzip`, `curl`.
+| File | Role |
+| --- | --- |
+| `engine/src/desktop_kde_wayland.rs` | Native KDE Wayland input (`/dev/uinput` absolute pointer + auto-detected AZERTY/QWERTY + clipboard-safe `wl-copy`/`wl-paste`), physical `Esc × 2` (`< 0.8 s`) via `evdev`, KWin `/WindowsRunner` & `kglobalaccel`, `spectacle`/PipeWire capture, `kde-check`. |
+| `engine/src/desktop_linux.rs` | AT-SPI2 D-Bus accessibility client (`observe`, `press`, `insert`, `adopt_new`), `.desktop` app launcher (`open`, `find_app`), X11 keysym mapping table (`vk_of()`), delegation to `desktop_kde_wayland.rs`. |
+| `engine/src/gpu.rs` & `engine/src/gmodel.rs` | Vulkan compute runtime with **pipelined Timeline Semaphore Relay (`mode 2`)** when `VK_AMD_device_coherent_memory` is absent (Mesa RADV / GFX12), `HOST_CACHED` mailbox buffers, `128 MiB` VRAM arena chunks, and 64-token `prime()` batching. |
+| `scripts/kde-screencast-helper.py` | PyGObject/GStreamer helper for `org.freedesktop.portal.ScreenCast` + `pipewiresrc` with persistent restore token. |
+| `scripts/wakeword-helper.py` | Local `openWakeWord` ONNX listener (`pw-record --raw`), auto-pausing on detection. |
+| `app/src/main/waylandOverlay.ts` | Native Ozone Wayland switches, KWin-compatible overlay `BrowserWindow` options, native `-webkit-app-region: drag`. |
+| `app/src/main/wakeword.ts` | Electron service supervising `wakeword-helper.py` with pause/resume synced to `PcOverlay`. |
+| `app/src/main/externalBackend.ts` | OpenAI-compatible streaming adapter (Self-hosted, Google Gemini, Custom) with multimodal vision, reasoning (`<think>`/`reasoning_content`), `thought_signature` roundtrip, and strict local VRAM exclusivity. |
+| `app/src/main/googleRateLimits.ts` | Client-side Google Gemini Free Tier quota pacing (`RPM`/`TPM`/`RPD`, midnight PT reset, `google-quotas.json`, `429` handling). |
+| `scripts/package-linux.sh` | Self-contained Linux x64 packager (`.tar.gz`, `.sha256`, `.run`, cached Electron). |
+| `scripts/sync-local.sh` | Fast atomic sync of `app/`, `lmx-engine`, helper scripts, and icon to `~/.local/share/LocalMaxxer/app`. |
+| `scripts/dev-kde.sh` / `scripts/doctor-kde.sh` | Dev launcher and environment diagnostic script. |
+| `scripts/test-kde-suite.mjs` | Zero-dependency `node:test` verification suite. |
 
-## Build & standalone install
-
-Build the self-contained Linux bundle (`LocalMaxxer-linux-x64.tar.gz` + `.run`, bundling Electron `45.4.1`, `lmx-engine`, and KDE helper scripts):
-
-```bash
-LMX_GLSLANG=/usr/bin/glslang bash scripts/package-linux.sh
-```
-
-The Electron archive is cached at `${XDG_CACHE_HOME:-$HOME/.cache}/localmaxxer-kde/` after the first download (SHA-256 verified).
-
-Install the built bundle without depending on any prior installation:
+## Verification & Build Commands
 
 ```bash
-LMX_TARBALL=release/LocalMaxxer-linux-x64.tar.gz sh install.sh
-# or run the self-extracting installer directly:
-sh release/LocalMaxxer-linux-x64.run
-```
-
-## Development & diagnostics
-
-```bash
-# Build Rust engine & Electron app
 LMX_GLSLANG=/usr/bin/glslang cargo test --manifest-path engine/Cargo.toml --offline
 LMX_GLSLANG=/usr/bin/glslang cargo build --release --manifest-path engine/Cargo.toml --offline
+./engine/target/release/lmx-engine kde-check
 npm --prefix app run typecheck && npm --prefix app run build
-
-# Run KDE Wayland + API + wakeword test suite
+python3 -m py_compile scripts/wakeword-helper.py scripts/kde-screencast-helper.py
+bash -n scripts/dev-kde.sh scripts/doctor-kde.sh scripts/package-linux.sh scripts/sync-local.sh install.sh uninstall.sh
 node --test scripts/test-kde-suite.mjs
-
-# Diagnose environment (engine, uinput, evdev, KWin, PipeWire, wakeword, models dir)
-./scripts/doctor-kde.sh
-
-# Launch dev build
-./scripts/dev-kde.sh
 ```
 
-## Optional wake word setup (`openWakeWord`)
+## Safety Invariants
 
-The wake word listener is completely optional and runs locally via PipeWire (`pw-record`):
+- **Physical `Esc × 2` kill-switch (`< 0.8 s`)** via `/dev/input/event*` (`evdev`, `50 ms` debounce), ignoring virtual `LocalMaxxer*` / `SkyKDE*` devices.
+- **Blocked dangerous shortcuts:** `ctrl+alt+f1..f12`, `ctrl+alt+del`, `ctrl+alt+backspace`, `ctrl+alt+esc`, `super+l`, `ctrl+alt+l`.
+- **Clipboard protection:** `wl-copy` only runs after binary backup via `wl-paste` (max 5 MB), then restores (or `--clear` if originally empty), with `stdin/stdout/stderr` redirected to `Stdio::null()`.
+- **Strict GPU VRAM exclusivity:** enabling an external API automatically unloads `lmx-engine` weights and blocks local loading until disabled.
+- **Strict renderer CSP (`style-src 'self'`):** no inline `style="..."` attributes in renderer templates.
 
-```bash
-python3 -m venv ~/.local/share/localmaxxer/wakeword-venv
-~/.local/share/localmaxxer/wakeword-venv/bin/pip install openwakeword onnxruntime
-```
+## Environment Variables
 
-Enable it in **Settings → Voice → Wake word (openWakeWord)**. You can point to any other venv via `LMX_WAKEWORD_PYTHON`.
+Override defaults in `${XDG_CONFIG_HOME:-$HOME/.config}/localmaxxer-kde/env` (mode `0600`, outside Git):
 
-## Environment variables
-
-Machine-local overrides can be stored permanently outside Git in `${XDG_CONFIG_HOME:-$HOME/.config}/localmaxxer-kde/env` (mode `0600`, one `KEY=VALUE` per line). On first install, `install.sh` automatically saves any custom `LMX_MODELS`, `LMX_WAKEWORD_PYTHON`, `LMX_PORTAL_TOKEN`, or `LMX_KEYMAP` set in your environment into that file. The `localmaxxer` launcher, `scripts/dev-kde.sh`, and `scripts/doctor-kde.sh` load it automatically (so values persist across terminals and KDE app-menu launches while explicit CLI overrides still win).
-
-| Variable | Default | Purpose |
-| --- | --- | --- |
-| `LMX_KEYMAP` | `auto` | Keyboard layout for `/dev/uinput`: `auto` (reads `$XDG_CONFIG_HOME/kxkbrc`, `XKB_DEFAULT_LAYOUT`, `LANG`), `fr` (AZERTY), or `us` (QWERTY) |
-| `LMX_MODELS` | `$XDG_DATA_HOME/LocalMaxxer/models` | Directory where local GGUF models are stored |
-| `LMX_WAKEWORD_PYTHON` | `~/.local/share/localmaxxer/wakeword-venv/bin/python` | Custom Python interpreter with `openwakeword` installed |
-| `LMX_PORTAL_TOKEN` | `$XDG_STATE_HOME/localmaxxer/portal-restore-token` | Custom PipeWire ScreenCast restore-token file |
-| `GEMINI_API_KEY` | *(unset)* | Optional env fallback for the Google Gemini OpenAI-compatible preset (keys entered in Settings are stored in `settings.json` with mode `0600`) |
-| `LMX_OZONE` | `auto` | Set to `x11` to force XWayland instead of native Wayland |
-| `LMX_PROFILE` | *(default Electron userData)* | Override profile directory (useful for isolated dev testing) |
-
-## Security notes
-
-- Local API keys entered in **Settings → Model & memory** are masked in the UI (`getPublicConfig()` never returns raw keys) and written to `settings.json` with POSIX permissions `0600`.
-- Unicode typing saves and restores the clipboard via `wl-paste` / `wl-copy` (max 5 MB).
-- Enabling an External API automatically unloads local `lmx-engine` weights and blocks local model loading until disabled, preventing dual GPU VRAM allocation on 8 GB cards.
-
-## Credits & license
-
-Built on top of [LocalMaxxer/LocalMaxxer](https://github.com/LocalMaxxer/LocalMaxxer). Released under the [MIT License](LICENSE).
+- `LMX_KEYMAP` (`auto` | `fr` | `us`)
+- `LMX_MODELS` (path to GGUF models directory)
+- `LMX_WAKEWORD_PYTHON` (Python interpreter with `openwakeword` installed)
+- `LMX_PORTAL_TOKEN` (PipeWire ScreenCast restore token path)
+- `LMX_RELAY` (`0` | `1` | `2`, defaults to `2` when `VK_AMD_device_coherent_memory` is absent)
+- `GEMINI_API_KEY` (optional fallback for Google Gemini preset)
+- `LMX_PROFILE` (isolated Electron userData directory)
