@@ -7,6 +7,8 @@ interface PcState {
   call?: string;
   mic?: string;
   progress?: number;
+  nativeDrag?: boolean;
+  waylandGlowOff?: boolean;
 }
 
 interface Caption {
@@ -256,7 +258,7 @@ function runOrb(b: PcBridge, voice: boolean): void {
   });
   let drag: { x: number; y: number; moved: number } | null = null;
   orb.addEventListener('pointerdown', (e) => {
-    if (e.button !== 0) return;
+    if (e.button !== 0 || state?.nativeDrag) return;
     orb.setPointerCapture(e.pointerId);
     drag = { x: e.screenX, y: e.screenY, moved: 0 };
   });
@@ -290,6 +292,8 @@ function runOrb(b: PcBridge, voice: boolean): void {
   if (voice) requestAnimationFrame(tick);
   const render = (s: PcState) => {
     state = s;
+    wrap.classList.toggle('native-drag', !!s.nativeDrag);
+    wrap.classList.toggle('wl-ring', !!s.waylandGlowOff);
     if (listening()) {
       void ear.listen(s.mic).catch(() => {
         wrap.dataset.state = 'error';

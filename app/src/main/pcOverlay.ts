@@ -1,6 +1,7 @@
 import { BrowserWindow, WebContents, ipcMain, screen } from 'electron';
 import * as crypto from 'node:crypto';
 import * as path from 'node:path';
+import { shouldShowFullscreenGlow, useNativeAppRegionDrag, waylandOverlayWindowOpts } from './waylandOverlay';
 
 type Send = (msg: Record<string, unknown>) => boolean | void;
 type Request = (msg: Record<string, unknown>, types: string[], ms: number) => Promise<Record<string, unknown>>;
@@ -20,6 +21,8 @@ interface OrbState {
   mic?: string;
   listenAt?: number;
   progress?: number;
+  nativeDrag?: boolean;
+  waylandGlowOff?: boolean;
 }
 
 const FORWARD = process.platform !== 'linux';
@@ -97,7 +100,7 @@ export class PcOverlay {
   private state: OrbState = { phase: 'start' };
 
   private voiceShown: '' | 'load' | 'ready' = '';
-  private model: { id: string | null; context: number | null; variant: string | null } = { id: null, context: null, variant: null };
+  private model: { id: string | null; context: number | null; variant: string | null; external: boolean } = { id: null, context: null, variant: null, external: false };
   private loading: { t0: number; floor: number; timer: NodeJS.Timeout } | null = null;
   private lastLoadMs = 100_000;
   private primes = 0;
@@ -105,7 +108,10 @@ export class PcOverlay {
   private readying: { id: string; timer: NodeJS.Timeout } | null = null;
   private part: { n: number; text: Promise<string> } | null = null;
 
-  constructor(private origin: string, private send: Send, private request: Request, private notify: (m: Record<string, unknown>) => void) {
+  private onVoiceActive?: (active: boolean) => void;
+
+  constructor(private origin: string, private send: Send, private request: Request, private notify: (m: Record<string, unknown>) => void, onVoiceActive?: (active: boolean) => void) {
+    this.onVoiceActive = onVoiceActive;
     ipcMain.on('pcx:stop', (e) => {
       if (this.fromUs(e.sender) && this.id) this.send({ type: 'cancel', id: this.id });
     });
@@ -174,24 +180,7 @@ export class PcOverlay {
 
   private overlayWindow(o: { w: number; h: number; focusable: boolean; clickThrough: boolean; url: string; preload: boolean; title?: string }): BrowserWindow {
     const win = new BrowserWindow({
-      width: o.w,
-      height: o.h,
-      frame: false,
-      transparent: true,
-      backgroundColor: '#00000000',
-      resizable: false,
-      maximizable: false,
-      minimizable: false,
-      fullscreenable: false,
-      focusable: o.focusable,
-      skipTaskbar: true,
-      hasShadow: false,
-      thickFrame: false,
-      alwaysOnTop: true,
-      type: process.platform === 'darwin' ? 'panel' : 'toolbar',
-      ...(process.platform === 'darwin' ? { enableLargerThanScreen: true } : {}),
-      show: false,
-      title: o.title ?? 'PC Maxxer',
+      ...waylandOverlayWindowOpts(o),
       webPreferences: webPrefs(o.preload),
     });
     win.setAlwaysOnTop(true, 'screen-saver');
@@ -283,6 +272,7 @@ export class PcOverlay {
   }
 
   private needsLoad(cfg: VoiceCfg): boolean {
+    if (this.model.external) return false;
     const m = this.model;
     return m.id !== cfg.gen.model || (!!cfg.gen.variant && m.variant !== cfg.gen.variant);
   }
@@ -326,7 +316,12 @@ export class PcOverlay {
     if (m.type === 'pc_primed') {
       if (this.readying && m.id === this.readying.id) this.ready();
     } else if (m.type === 'model_state') {
-      this.model = { id: m.loaded ? String(m.model ?? '') : null, context: typeof m.context === 'number' ? m.context : null, variant: typeof m.variant === 'string' ? m.variant : null };
+      this.model = {
+        id: m.loaded ? String(m.model ?? '') : null,
+        context: typeof m.context === 'number' ? m.context : null,
+        variant: typeof m.variant === 'string' ? m.variant : null,
+        external: m.external === true,
+      };
       if (this.loading && this.voice) {
         if (!this.needsLoad(this.voice)) this.finishLoad();
         else if (m.id === 'pcv-load') this.loadFailed('Qwen 4 could not load. Try again.');
@@ -345,7 +340,9 @@ export class PcOverlay {
   private voiceUi(on: boolean, ready: boolean): void {
     const now = on ? (ready ? 'ready' : 'load') : '';
     if (this.voiceShown === now) return;
+    const wasOn = this.voiceShown !== '';
     this.voiceShown = now;
+    if (on !== wasOn) this.onVoiceActive?.(on);
     this.notify({ type: 'pc_voice', on, ready });
   }
 
@@ -362,6 +359,7 @@ export class PcOverlay {
 
   private openGlows(): void {
     this.closeGlows();
+    if (!shouldShowFullscreenGlow()) return;
     for (const d of screen.getAllDisplays()) {
       const g = this.overlayWindow({ w: d.bounds.width, h: d.bounds.height, focusable: false, clickThrough: true, url: 'pc-overlay.html?glow=1', preload: false });
       g.setBounds(d.bounds);
@@ -434,6 +432,7 @@ export class PcOverlay {
   }
 
   private drag(dx: number, dy: number): void {
+    if (useNativeAppRegionDrag()) return;
     const b = this.orbBounds();
     const all = screen.getAllDisplays().map((d) => d.bounds);
     const mid = b.x + b.width / 2;
@@ -452,7 +451,12 @@ export class PcOverlay {
 
   private push(): void {
     this.place();
-    if (this.orb && !this.orb.isDestroyed()) this.orb.webContents.send('pcx:state', this.state);
+    const payload: OrbState = {
+      ...this.state,
+      nativeDrag: useNativeAppRegionDrag(),
+      waylandGlowOff: !shouldShowFullscreenGlow(),
+    };
+    if (this.orb && !this.orb.isDestroyed()) this.orb.webContents.send('pcx:state', payload);
   }
 
   private say(text: string, kind: 'ai' | 'ask' | 'note' | 'status' = 'ai'): void {
@@ -571,7 +575,7 @@ export class PcOverlay {
     this.voice = null;
     this.notes = [];
     this.close();
-    if (offload && wasVoice) setTimeout(() => this.send({ type: 'unload' }), 400);
+    if (offload && wasVoice && !this.model.external) setTimeout(() => this.send({ type: 'unload' }), 400);
   }
 
   onEngine(m: Record<string, unknown>): void {

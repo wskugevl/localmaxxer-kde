@@ -54,3 +54,6 @@ body.mode-caption.up { align-items: flex-end; }
 .orb-wrap[data-state="load"] .orb-ring { opacity: 0; animation: none; }
 .cap[data-kind="status"] { border-color: rgba(255, 255, 255, 0.12); }
 .cap[data-kind="status"] .cap-text { font-weight: 500; font-size: 15px; color: #d6d4cf; font-variant-numeric: tabular-nums; }
+.orb-wrap.native-drag .orb { -webkit-app-region: drag; }
+.orb-wrap.native-drag .orb-btn { -webkit-app-region: no-drag; }
+.orb-wrap.wl-ring .orb { box-shadow: 0 0 0 2px rgba(255, 106, 20, 0.72), 0 0 18px rgba(255, 106, 20, 0.38); }
