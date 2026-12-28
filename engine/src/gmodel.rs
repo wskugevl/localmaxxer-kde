@@ -654,6 +654,7 @@ impl GpuModel {
         let kv_need = n_attn * max_pages;
         let mut slots = Vec::new();
         let mut slot_class = Vec::new();
+        g.chunk = 128 << 20;
         if !gpu_exp || class_size.iter().all(|s| *s < kv_page_bytes) {
             class_size = vec![kv_page_bytes];
             for _ in 0..kv_need {
@@ -791,7 +792,18 @@ impl GpuModel {
         if gpu_exp && n > 0 {
             gm.pick_moe()?;
         }
-        if gpu_exp && n > 0 && std::env::var("LMX_NOZS").is_err() {
+        let radv_gfx12 = cfg!(target_os = "linux") && gm.g.name.contains("RADV GFX12");
+        let no_zs = match std::env::var("LMX_NOZS").as_deref() {
+            Ok("0") => false,
+            Ok(_) => true,
+            Err(_) => radv_gfx12 && !gm.g.relays(),
+        };
+        if gpu_exp && n > 0 && !no_zs && gm.g.relays() {
+            crate::ipc::log("info", format!("using timeline semaphore relay (mode {}) for GPU/CPU sync", if gm.g.relay_split() { 2 } else { 1 }));
+        } else if gpu_exp && n > 0 && no_zs && radv_gfx12 && std::env::var("LMX_NOZS").is_err() {
+            crate::ipc::log("info", "disabling zero-sync mailbox on RADV GFX12 (set LMX_NOZS=0 to force)");
+        }
+        if gpu_exp && n > 0 && !no_zs {
             let stride = (128 + 2 * dm.h + 63) & !63;
             let mail = gm.g.mailbox_buffer(((c.n_layer * ZT * stride + 64 + dm.pe) * 4) as u64)?;
             unsafe { std::ptr::write_bytes(mail.2, 0, (c.n_layer * ZT * stride + 64 + dm.pe) * 4) };
@@ -806,7 +818,7 @@ impl GpuModel {
             let mut iters = 1_000_000u32;
             let mut total = u32::MAX;
             let mut guard = Vec::new();
-            if !cfg!(windows) {
+            if !cfg!(windows) && !gm.g.relays() {
                 let probe = mail.0 + 400;
                 let calib = 20_000u32;
                 let p = Push::new().addr(probe).u32(u32::MAX).u32(calib).addr(probe + 8).u32(u32::MAX);
@@ -1923,17 +1935,27 @@ impl GpuModel {
         self.g.dispatch("route1", &p, n as u32);
         self.g.barrier();
         let both = if self.share > 0 && n >= self.share && dm.nu <= 8 && self.uq < self.share_max { self.zs.as_ref().map(|z| z.both) } else { None };
+        let split_relay = !self.marks.is_empty() && self.g.relay_split();
+        if split_relay {
+            self.marks[l] = self.g.relay_tell()?;
+        }
         self.run_experts(l, n, both);
         if !self.marks.is_empty() {
-            self.marks[l] = self.g.hand_over()?;
+            if split_relay {
+                self.g.relay_hold(self.marks[l])?;
+            } else {
+                self.marks[l] = self.g.hand_over()?;
+            }
         }
-        if std::env::var("LMX_ZSBAR").is_ok() {
-            self.g.barrier();
+        if self.marks.is_empty() {
+            if std::env::var("LMX_ZSBAR").is_ok() {
+                self.g.barrier();
+            }
+            let from = l.checked_sub(self.lag).filter(|&f| self.late_ok(f));
+            let late = self.zs.as_ref().unwrap().late.0 + (from.unwrap_or(0) * (LATE_HEAD + ZT * dm.h) * 4) as u64;
+            let p = Push::new().addr(mail_l).addr(tab.a).addr(doom).addr(late).u32(seq).u32(iters).u32(n as u32).u32(ts as u32).u32(total).u32(from.is_some() as u32);
+            self.g.dispatch("wait2", &p, 1);
         }
-        let from = l.checked_sub(self.lag).filter(|&f| self.late_ok(f));
-        let late = self.zs.as_ref().unwrap().late.0 + (from.unwrap_or(0) * (LATE_HEAD + ZT * dm.h) * 4) as u64;
-        let p = Push::new().addr(mail_l).addr(tab.a).addr(doom).addr(late).u32(seq).u32(iters).u32(n as u32).u32(ts as u32).u32(total).u32(from.is_some() as u32);
-        self.g.dispatch("wait2", &p, 1);
         self.g.barrier();
         let routed = mail_l + ((128 + dm.h) * 4) as u64;
         let p = Push::new().addr(routed).addr(sg.a).addr(sh.a).addr(yx.a).addr(tab.a).addr(y.a).u32(dm.h as u32).u32(n as u32).u32(ts as u32).u32(stride as u32).u32(if both.is_some() { dm.nu as u32 } else { 0 }).addr(both.unwrap_or(tab).at(640));

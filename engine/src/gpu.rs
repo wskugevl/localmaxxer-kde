@@ -74,6 +74,7 @@ struct Relay {
     turn: usize,
     count: u64,
     hold: u64,
+    mode: u8,
 }
 
 struct Porter {
@@ -159,7 +160,7 @@ impl Gpu {
         let has_ext = |n: &std::ffi::CStr| exts.iter().any(|e| e.extension_name_as_c_str().map(|c| c == n).unwrap_or(false));
         let coherent_amd = has_ext(vk::AMD_DEVICE_COHERENT_MEMORY_NAME);
         let mut fcoh = vk::PhysicalDeviceCoherentMemoryFeaturesAMD::default().device_coherent_memory(true);
-        let (dot8, sizes, loose) = {
+        let (dot8, sizes, loose, has_timeline) = {
             let mut q12 = vk::PhysicalDeviceVulkan12Features::default();
             let mut q13 = vk::PhysicalDeviceVulkan13Features::default();
             let mut qf = vk::PhysicalDeviceFeatures2::default().push_next(&mut q12).push_next(&mut q13);
@@ -170,6 +171,7 @@ impl Gpu {
                 new && q13.shader_integer_dot_product == vk::TRUE && !cfg!(target_os = "macos") && std::env::var("LMX_NODOT8").is_err(),
                 new && q13.subgroup_size_control == vk::TRUE && q13.compute_full_subgroups == vk::TRUE,
                 q12.subgroup_broadcast_dynamic_id == vk::TRUE,
+                q12.timeline_semaphore == vk::TRUE,
             )
         };
         if deep && !dot8 {
@@ -186,7 +188,21 @@ impl Gpu {
             0
         };
         f12 = f12.subgroup_broadcast_dynamic_id(wave > 0);
-        let relays = cfg!(target_os = "macos") && !deep;
+        let relay_mode: u8 = if deep {
+            0
+        } else {
+            match std::env::var("LMX_RELAY").as_deref() {
+                Ok("0") => 0,
+                Ok("1") if has_timeline => 1,
+                Ok("2") if has_timeline => 2,
+                Ok(_) if has_timeline => 1,
+                Ok(_) => 0,
+                Err(_) if cfg!(target_os = "macos") => 1,
+                Err(_) if cfg!(target_os = "linux") && !coherent_amd && has_timeline => 2,
+                Err(_) => 0,
+            }
+        };
+        let relays = relay_mode > 0;
         if relays {
             f12 = f12.timeline_semaphore(true);
         }
@@ -236,7 +252,7 @@ impl Gpu {
                 unsafe { dev.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut kind), None) }.map_err(|e| e.to_string())
             };
             let ring = unsafe { dev.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(RELAYS)) }.map_err(|e| e.to_string())?;
-            Some(Relay { told: line()?, heard: line()?, ring, turn: 0, count: 0, hold: 0 })
+            Some(Relay { told: line()?, heard: line()?, ring, turn: 0, count: 0, hold: 0, mode: relay_mode })
         } else {
             None
         };
@@ -388,7 +404,7 @@ impl Gpu {
             let ti = match kind {
                 Mem::Device => find_type(&self.mem, req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL, vk::MemoryPropertyFlags::HOST_VISIBLE),
                 Mem::Upload => find_type(&self.mem, req.memory_type_bits, coherent, vk::MemoryPropertyFlags::DEVICE_LOCAL),
-                Mem::Post if !self.coherent_amd && self.has_type(req.memory_type_bits, coherent | vk::MemoryPropertyFlags::HOST_CACHED) => find_type(&self.mem, req.memory_type_bits, coherent | vk::MemoryPropertyFlags::HOST_CACHED, vk::MemoryPropertyFlags::DEVICE_LOCAL),
+                Mem::Post | Mem::Mailbox if !self.coherent_amd && (kind == Mem::Post || self.relay.is_some()) && self.has_type(req.memory_type_bits, coherent | vk::MemoryPropertyFlags::HOST_CACHED) => find_type(&self.mem, req.memory_type_bits, coherent | vk::MemoryPropertyFlags::HOST_CACHED, vk::MemoryPropertyFlags::DEVICE_LOCAL),
                 Mem::Mailbox | Mem::Post => find_type(&self.mem, req.memory_type_bits, coherent | vk::MemoryPropertyFlags::DEVICE_UNCACHED_AMD | vk::MemoryPropertyFlags::HOST_CACHED, vk::MemoryPropertyFlags::DEVICE_LOCAL)
                     .filter(|&i| self.coherent_amd && self.mem.memory_types[i as usize].property_flags.contains(coherent | vk::MemoryPropertyFlags::DEVICE_UNCACHED_AMD | vk::MemoryPropertyFlags::HOST_CACHED))
                     .or_else(|| find_type(&self.mem, req.memory_type_bits, coherent | vk::MemoryPropertyFlags::DEVICE_UNCACHED_AMD, vk::MemoryPropertyFlags::DEVICE_LOCAL).filter(|&i| self.coherent_amd && self.mem.memory_types[i as usize].property_flags.contains(coherent | vk::MemoryPropertyFlags::DEVICE_UNCACHED_AMD)))
@@ -902,6 +918,10 @@ impl Gpu {
         self.relay.is_some()
     }
 
+    pub fn relay_split(&self) -> bool {
+        self.relay.as_ref().map(|r| r.mode >= 2).unwrap_or(false)
+    }
+
     pub fn hand_over(&mut self) -> Result<u64, String> {
         self.begin();
         let t0 = std::time::Instant::now();
@@ -929,6 +949,55 @@ impl Gpu {
         }
         self.t_submit += t0.elapsed().as_secs_f64();
         Ok(r.count)
+    }
+
+    pub fn relay_tell(&mut self) -> Result<u64, String> {
+        self.begin();
+        let t0 = std::time::Instant::now();
+        let r = self.relay.as_mut().ok_or("no relay on this system")?;
+        r.count += 1;
+        unsafe {
+            self.dev.end_command_buffer(self.cmd).map_err(|e| e.to_string())?;
+            let (cbs, on, at, stage, to, next) = ([self.cmd], [r.heard], [r.hold], [vk::PipelineStageFlags::ALL_COMMANDS], [r.told], [r.count]);
+            let held = r.hold > 0;
+            let mut line = vk::TimelineSemaphoreSubmitInfo::default().signal_semaphore_values(&next);
+            if held {
+                line = line.wait_semaphore_values(&at);
+            }
+            let mut si = vk::SubmitInfo::default().command_buffers(&cbs).signal_semaphores(&to);
+            if held {
+                si = si.wait_semaphores(&on).wait_dst_stage_mask(&stage);
+            }
+            self.dev.queue_submit(self.queue, &[si.push_next(&mut line)], vk::Fence::null()).map_err(|e| e.to_string())?;
+            let turn = r.turn;
+            std::mem::swap(&mut self.cmd, &mut r.ring[turn]);
+            r.turn = (turn + 1) % r.ring.len();
+            r.hold = 0;
+            self.dev.reset_command_buffer(self.cmd, vk::CommandBufferResetFlags::empty()).map_err(|e| e.to_string())?;
+            self.dev.begin_command_buffer(self.cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).map_err(|e| e.to_string())?;
+        }
+        self.t_submit += t0.elapsed().as_secs_f64();
+        Ok(r.count)
+    }
+
+    pub fn relay_hold(&mut self, mark: u64) -> Result<(), String> {
+        self.begin();
+        let t0 = std::time::Instant::now();
+        let r = self.relay.as_mut().ok_or("no relay on this system")?;
+        unsafe {
+            self.dev.end_command_buffer(self.cmd).map_err(|e| e.to_string())?;
+            let cbs = [self.cmd];
+            let si = [vk::SubmitInfo::default().command_buffers(&cbs)];
+            self.dev.queue_submit(self.queue, &si, vk::Fence::null()).map_err(|e| e.to_string())?;
+            let turn = r.turn;
+            std::mem::swap(&mut self.cmd, &mut r.ring[turn]);
+            r.turn = (turn + 1) % r.ring.len();
+            r.hold = mark;
+            self.dev.reset_command_buffer(self.cmd, vk::CommandBufferResetFlags::empty()).map_err(|e| e.to_string())?;
+            self.dev.begin_command_buffer(self.cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).map_err(|e| e.to_string())?;
+        }
+        self.t_submit += t0.elapsed().as_secs_f64();
+        Ok(())
     }
 
     pub fn told(&self, mark: u64) -> bool {

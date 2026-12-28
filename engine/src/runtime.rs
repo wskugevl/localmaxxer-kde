@@ -2214,7 +2214,7 @@ pub fn prime(engine: &Engine, effort: Effort, video: bool) -> Result<bool, Strin
     let mut probe = ids.clone();
     probe.push(0);
     let reused = st.prepare(&probe)?;
-    let chunk = st.model.prefill_chunk().min(8).max(1);
+    let chunk = st.model.prefill_chunk().min(64).max(1);
     for ch in ids[reused.min(ids.len())..].chunks(chunk) {
         if PRIME_STOP.load(Ordering::Relaxed) {
             return Ok(false);
