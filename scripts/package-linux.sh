@@ -26,7 +26,18 @@ trap 'rm -rf "$work"' EXIT
 if [ -n "${LMX_ELECTRON_ZIP:-}" ]; then
   cp "$LMX_ELECTRON_ZIP" "$work/$ELECTRON_ZIP"
 else
-  curl -fsSL "https://github.com/electron/electron/releases/download/v$ELECTRON_VERSION/$ELECTRON_ZIP" -o "$work/$ELECTRON_ZIP"
+  cache_dir="${XDG_CACHE_HOME:-$HOME/.cache}/localmaxxer-kde"
+  cached="$cache_dir/$ELECTRON_ZIP"
+  if [ -f "$cached" ] && echo "$ELECTRON_SHA256  $cached" | sha256sum -c --quiet - 2>/dev/null; then
+    echo "Using cached $cached"
+    cp "$cached" "$work/$ELECTRON_ZIP"
+  else
+    mkdir -p "$cache_dir"
+    curl -fsSL "https://github.com/electron/electron/releases/download/v$ELECTRON_VERSION/$ELECTRON_ZIP" -o "$cached.tmp"
+    echo "$ELECTRON_SHA256  $cached.tmp" | sha256sum -c --quiet - || { rm -f "$cached.tmp"; echo "Electron download failed its checksum" >&2; exit 1; }
+    mv "$cached.tmp" "$cached"
+    cp "$cached" "$work/$ELECTRON_ZIP"
+  fi
 fi
 echo "$ELECTRON_SHA256  $work/$ELECTRON_ZIP" | sha256sum -c --quiet - || { echo "Electron download failed its checksum" >&2; exit 1; }
 
@@ -48,6 +59,9 @@ cp -r "$ROOT/app/dist" "$ROOT/app/ui" "$ROOT/app/assets" "$app/"
 cp "$engine" "$stage/resources/engine/lmx-engine"
 strip "$stage/resources/engine/lmx-engine" 2>/dev/null || true
 chmod 755 "$stage/localmaxxer" "$stage/resources/engine/lmx-engine"
+mkdir -p "$stage/resources/scripts"
+[ -f "$ROOT/scripts/wakeword-helper.py" ] && install -m 755 "$ROOT/scripts/wakeword-helper.py" "$stage/resources/scripts/wakeword-helper.py"
+[ -f "$ROOT/scripts/kde-screencast-helper.py" ] && install -m 755 "$ROOT/scripts/kde-screencast-helper.py" "$stage/resources/scripts/kde-screencast-helper.py"
 [ -f "$ROOT/uninstall.sh" ] && install -m 755 "$ROOT/uninstall.sh" "$stage/uninstall.sh"
 
 mkdir -p "$OUT"

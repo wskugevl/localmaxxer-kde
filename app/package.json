@@ -2,7 +2,7 @@
   "name": "localmaxxer",
   "productName": "LocalMaxxer",
   "version": "0.3.0",
-  "updateRepo": "LocalMaxxer/LocalMaxxer",
+  "updateRepo": "wskugevl/localmaxxer-kde",
   "private": true,
   "description": "Fast local Mixture-of-Experts AI for everyday GPUs",
   "author": "LocalMaxxer contributors",

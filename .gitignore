@@ -9,3 +9,6 @@ app/ui/js/
 engine/vendor/
 engine/.cargo/
 models/
+.dev-electron/
+GEMINI.md
+scripts/__pycache__/

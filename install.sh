@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 
-REPO="${LMX_REPO:-LocalMaxxer/LocalMaxxer}"
+REPO="${LMX_REPO:-wskugevl/localmaxxer-kde}"
 BASE="${LMX_BASE_URL:-https://github.com/$REPO/releases/latest/download}"
 GLSLANG_VERSION=16.6.0
 NODE_VERSION=26.15.0
@@ -144,8 +144,46 @@ install_linux() {
     fi
   fi
 
+  lmx_env_dir="${XDG_CONFIG_HOME:-$HOME/.config}/localmaxxer-kde"
+  lmx_env_file="$lmx_env_dir/env"
+  if [ ! -f "$lmx_env_file" ] && { [ -n "${LMX_MODELS:-}" ] || [ -n "${LMX_WAKEWORD_PYTHON:-}" ] || [ -n "${LMX_PORTAL_TOKEN:-}" ] || [ -n "${LMX_KEYMAP:-}" ]; }; then
+    mkdir -p "$lmx_env_dir"
+    : >"$lmx_env_file"
+    [ -n "${LMX_MODELS:-}" ] && printf 'LMX_MODELS=%s\n' "$LMX_MODELS" >>"$lmx_env_file"
+    [ -n "${LMX_WAKEWORD_PYTHON:-}" ] && printf 'LMX_WAKEWORD_PYTHON=%s\n' "$LMX_WAKEWORD_PYTHON" >>"$lmx_env_file"
+    [ -n "${LMX_PORTAL_TOKEN:-}" ] && printf 'LMX_PORTAL_TOKEN=%s\n' "$LMX_PORTAL_TOKEN" >>"$lmx_env_file"
+    [ -n "${LMX_KEYMAP:-}" ] && printf 'LMX_KEYMAP=%s\n' "$LMX_KEYMAP" >>"$lmx_env_file"
+    chmod 600 "$lmx_env_file"
+    say "Saved local environment overrides to $lmx_env_file"
+  fi
+
   mkdir -p "$bin"
-  printf '#!/bin/sh\nexec "%s/localmaxxer"%s ${DISPLAY:+--ozone-platform=x11} "$@"\n' "$dir" "$flags" >"$bin/localmaxxer"
+  cat >"$bin/localmaxxer" <<'EOF_LAUNCHER'
+#!/bin/sh
+LMX_ENV_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/localmaxxer-kde/env"
+if [ -f "$LMX_ENV_FILE" ]; then
+  while IFS= read -r lmx_line || [ -n "$lmx_line" ]; do
+    case "$lmx_line" in ''|'#'*) continue ;; esac
+    lmx_key="${lmx_line%%=*}"
+    [ "$lmx_key" != "$lmx_line" ] || continue
+    lmx_val="${lmx_line#*=}"
+    case "$lmx_key" in LMX_*|GEMINI_API_KEY) ;; *) continue ;; esac
+    case "$lmx_key" in *[!A-Za-z0-9_]*) continue ;; esac
+    eval "lmx_cur=\"\${$lmx_key:-}\""
+    [ -z "$lmx_cur" ] && export "$lmx_key=$lmx_val"
+  done < "$LMX_ENV_FILE"
+fi
+if [ "${LMX_OZONE:-}" = "x11" ]; then
+  OZONE_FLAG="--ozone-platform=x11"
+elif [ -n "${WAYLAND_DISPLAY:-}" ]; then
+  OZONE_FLAG="--ozone-platform-hint=auto --enable-transparent-visuals"
+elif [ -n "${DISPLAY:-}" ]; then
+  OZONE_FLAG="--ozone-platform=x11"
+else
+  OZONE_FLAG=""
+fi
+EOF_LAUNCHER
+  printf 'exec "%s/localmaxxer"%s $OZONE_FLAG "$@"\n' "$dir" "$flags" >>"$bin/localmaxxer"
   chmod 755 "$bin/localmaxxer"
   icons="$share/icons/hicolor/256x256/apps"
   apps="$share/applications"
