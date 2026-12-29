@@ -926,20 +926,20 @@ pub fn is_risky_evdev_combo(mods: &[u16], mains: &[u16]) -> bool {
 
 // --- Public input operations ---
 
-pub fn move_to(x: i32, y: i32) {
-    let _ = with_ctrl(|c| c.move_abs(x, y));
+pub fn move_to(x: i32, y: i32) -> Result<(), String> {
+    with_ctrl(|c| c.move_abs(x, y))
 }
 
-pub fn click(x: i32, y: i32, which: &str, count: u32) {
-    let _ = with_ctrl(|c| c.click(x, y, which, count));
+pub fn click(x: i32, y: i32, which: &str, count: u32) -> Result<(), String> {
+    with_ctrl(|c| c.click(x, y, which, count))
 }
 
-pub fn drag(a: (i32, i32), b: (i32, i32)) {
-    let _ = with_ctrl(|c| c.drag(a, b));
+pub fn drag(a: (i32, i32), b: (i32, i32)) -> Result<(), String> {
+    with_ctrl(|c| c.drag(a, b))
 }
 
-pub fn wheel(x: i32, y: i32, amount: i32) {
-    let _ = with_ctrl(|c| c.wheel(x, y, amount));
+pub fn wheel(x: i32, y: i32, amount: i32) -> Result<(), String> {
+    with_ctrl(|c| c.wheel(x, y, amount))
 }
 
 pub fn chord(keys: &[u32]) -> Result<(), String> {
@@ -968,7 +968,7 @@ fn pick_backup_mime(mimes: &[String]) -> Option<(String, bool)> {
         return Some((m, true));
     }
     if let Some(m) = find(|l| l == "text/uri-list") {
-        return Some((m, true));
+        return Some((m, false));
     }
     if let Some(m) = find(|l| l == "text/plain;charset=utf-8") {
         return Some((m, false));
@@ -977,21 +977,28 @@ fn pick_backup_mime(mimes: &[String]) -> Option<(String, bool)> {
         return Some((m, false));
     }
     if let Some(m) = find(|l| l == "text/html") {
-        return Some((m, true));
+        return Some((m, false));
     }
-    mimes.first().cloned().map(|m| (m, true))
+    mimes.first().cloned().map(|m| {
+        let is_text = m.to_ascii_lowercase().starts_with("text/");
+        (m, !is_text)
+    })
 }
 
 fn snapshot_clipboard() -> Result<Option<(String, Vec<u8>)>, String> {
-    let out = match Command::new("wl-paste")
+    let out = Command::new("wl-paste")
         .arg("--list-types")
         .stdin(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .output()
-    {
-        Ok(o) if o.status.success() => o,
-        _ => return Ok(None),
-    };
+        .map_err(|e| format!("wl-paste --list-types failed: {e}"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).to_ascii_lowercase();
+        if err.contains("nothing is copied") || err.contains("no selection") || err.trim().is_empty() {
+            return Ok(None);
+        }
+        return Err(format!("wl-paste --list-types failed: {}", err.trim()));
+    }
     let mimes: Vec<String> = String::from_utf8_lossy(&out.stdout)
         .lines()
         .map(str::trim)
@@ -1006,29 +1013,42 @@ fn snapshot_clipboard() -> Result<Option<(String, Vec<u8>)>, String> {
     if !non_text {
         cmd.arg("--no-newline");
     }
-    let data = cmd
+    let mut child = cmd
         .stdin(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .output()
-        .map_err(|e| format!("wl-paste backup failed: {e}"))?;
-    if !data.status.success() {
-        return Err(format!("wl-paste backup failed for {mime}"));
+        .spawn()
+        .map_err(|e| format!("wl-paste backup spawn failed: {e}"))?;
+    let mut buf = Vec::new();
+    if let Some(stdout) = child.stdout.take() {
+        stdout
+            .take((MAX_CLIPBOARD_BYTES + 1) as u64)
+            .read_to_end(&mut buf)
+            .map_err(|e| format!("wl-paste backup read failed: {e}"))?;
     }
-    if data.stdout.len() > MAX_CLIPBOARD_BYTES {
+    if buf.len() > MAX_CLIPBOARD_BYTES {
+        let _ = child.kill();
+        let _ = child.wait();
         return Err(format!("clipboard payload > 5 MB ({mime}); aborting paste to protect data"));
     }
-    Ok(Some((mime, data.stdout)))
+    let status = child.wait().map_err(|e| format!("wl-paste backup wait failed: {e}"))?;
+    if !status.success() {
+        return Err(format!("wl-paste backup failed for {mime}"));
+    }
+    Ok(Some((mime, buf)))
 }
 
 fn wl_copy_text(text: &str) -> Result<(), String> {
-    let status = Command::new("wl-copy")
-        .arg("--")
-        .arg(text)
-        .stdin(Stdio::null())
+    let mut child = Command::new("wl-copy")
+        .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .status()
-        .map_err(|e| format!("wl-copy failed: {e}"))?;
+        .spawn()
+        .map_err(|e| format!("wl-copy spawn failed: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(text.as_bytes()).map_err(|e| format!("wl-copy write failed: {e}"))?;
+    }
+    let status = child.wait().map_err(|e| format!("wl-copy wait failed: {e}"))?;
     if status.success() {
         Ok(())
     } else {
@@ -1064,23 +1084,29 @@ fn wl_clear() {
         .status();
 }
 
-fn wait_clipboard_ready() {
-    let deadline = Instant::now() + Duration::from_millis(350);
+fn wait_clipboard_ready(expected: &str) -> bool {
+    let want = expected.as_bytes();
+    let deadline = Instant::now() + Duration::from_millis(400);
     while Instant::now() < deadline {
-        if let Ok(st) = Command::new("wl-paste")
-            .arg("--list-types")
+        if let Ok(mut child) = Command::new("wl-paste")
+            .arg("--no-newline")
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
+            .stdout(Stdio::piped())
             .stderr(Stdio::null())
-            .status()
+            .spawn()
         {
-            if st.success() {
-                std::thread::sleep(Duration::from_millis(20));
-                return;
+            let mut got = Vec::new();
+            if let Some(stdout) = child.stdout.take() {
+                let _ = stdout.take(want.len() as u64 + 64).read_to_end(&mut got);
+            }
+            let ok = child.wait().map(|s| s.success()).unwrap_or(false);
+            if ok && got == want {
+                return true;
             }
         }
         std::thread::sleep(Duration::from_millis(20));
     }
+    false
 }
 
 fn type_direct(s: &str) -> Result<(), String> {
@@ -1112,7 +1138,15 @@ pub fn type_text(s: &str, in_terminal: bool) -> Result<(), String> {
         match snapshot_clipboard() {
             Ok(prev) => {
                 if wl_copy_text(s).is_ok() {
-                    wait_clipboard_ready();
+                    if !wait_clipboard_ready(s) {
+                        match prev {
+                            Some((mime, data)) => {
+                                let _ = wl_copy_bytes(&mime, &data);
+                            }
+                            None => wl_clear(),
+                        }
+                        return type_direct(s);
+                    }
                     let v_key = char_to_evdev('v', &keymap()).map(|(_, c)| c).unwrap_or(KEY_V);
                     let mods: &[u16] = if in_terminal { &[KEY_LEFTCTRL, KEY_LEFTSHIFT] } else { &[KEY_LEFTCTRL] };
                     let paste_res = with_ctrl(|c| c.chord_evdev(mods, &[v_key]));
@@ -1175,7 +1209,7 @@ impl EscDoubleTapTracker {
 }
 
 pub fn is_ignored_device_name(name: &str) -> bool {
-    name.starts_with("LocalMaxxer")
+    name.starts_with("LocalMaxxer") || name.starts_with("SkyKDE")
 }
 
 fn bit_is_set(bits: &[u8], bit: u16) -> bool {
@@ -1232,12 +1266,6 @@ fn open_keyboard_devices() -> Vec<File> {
     out
 }
 
-fn ev_time_ms(ev: &InputEvent) -> u64 {
-    let sec = ev.time.tv_sec.max(0) as u64;
-    let usec = ev.time.tv_usec.max(0) as u64;
-    sec.saturating_mul(1000).saturating_add(usec / 1000)
-}
-
 pub fn start_evdev_hook() -> bool {
     if HOOK_STARTED.swap(true, Ordering::SeqCst) {
         return true;
@@ -1250,6 +1278,7 @@ pub fn start_evdev_hook() -> bool {
     std::thread::spawn(move || {
         let mut devs = initial;
         let mut tracker = EscDoubleTapTracker::new(800, 50);
+        let hook_start = Instant::now();
         let mut raw = [0u8; std::mem::size_of::<InputEvent>() * 8];
         loop {
             if devs.is_empty() {
@@ -1279,7 +1308,7 @@ pub fn start_evdev_hook() -> bool {
                                 let ev: InputEvent = unsafe { std::ptr::read_unaligned(chunk.as_ptr() as *const InputEvent) };
                                 if ev.ev_type == EV_KEY && ev.code == KEY_ESC && ev.value == 1 {
                                     if ARMED.load(Ordering::Relaxed) && !INJECTING.load(Ordering::Relaxed) {
-                                        if tracker.handle_press(ev_time_ms(&ev)) {
+                                        if tracker.handle_press(hook_start.elapsed().as_millis() as u64) {
                                             STOP.store(true, Ordering::SeqCst);
                                         }
                                     }
@@ -1569,11 +1598,25 @@ fn screencast_helper_path() -> Option<PathBuf> {
     cwd.is_file().then(|| cwd.to_path_buf())
 }
 
+const MAX_SCREENSHOT_BYTES: usize = 11 * 1024 * 1024;
+
+fn create_private_tmp(path: &Path) -> Result<(), String> {
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(path).map(|_| ()).map_err(|e| format!("failed to create temp screenshot: {e}"))
+}
+
 fn try_pipewire_capture(max_width: u32) -> Option<CapturedScreen> {
     let token = portal_token_path()?;
     let helper = screencast_helper_path()?;
     let ts = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
     let out_file = PathBuf::from(format!("/dev/shm/lmx-pw-{}-{ts}.png", std::process::id()));
+    create_private_tmp(&out_file).ok()?;
     let res = Command::new("/usr/bin/python3")
         .args([
             helper.to_string_lossy().as_ref(),
@@ -1595,7 +1638,7 @@ fn try_pipewire_capture(max_width: u32) -> Option<CapturedScreen> {
     }
     let bytes = fs::read(&out_file).ok();
     let _ = fs::remove_file(&out_file);
-    let bytes = bytes.filter(|b| !b.is_empty())?;
+    let bytes = bytes.filter(|b| !b.is_empty() && b.len() <= MAX_SCREENSHOT_BYTES)?;
     let line = String::from_utf8_lossy(&res.stdout);
     let (ow, oh) = screen_size();
     let (w, h) = line
@@ -1618,6 +1661,7 @@ pub fn capture_screen(max_width: u32) -> Result<CapturedScreen, String> {
     }
     let ts = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
     let tmp = PathBuf::from(format!("/tmp/lmx-shot-{}-{ts}.png", std::process::id()));
+    create_private_tmp(&tmp)?;
     let out = Command::new("spectacle")
         .args(["-b", "-n", "-f", "-o", tmp.to_string_lossy().as_ref()])
         .stdin(Stdio::null())
@@ -1634,6 +1678,9 @@ pub fn capture_screen(max_width: u32) -> Result<CapturedScreen, String> {
     let bytes = bytes?;
     if bytes.is_empty() {
         return Err("spectacle produced an empty screenshot".into());
+    }
+    if bytes.len() > MAX_SCREENSHOT_BYTES {
+        return Err(format!("screenshot too large ({} bytes, limit {} bytes)", bytes.len(), MAX_SCREENSHOT_BYTES));
     }
     let (w, h) = screen_size();
     Ok(CapturedScreen {
@@ -1783,5 +1830,12 @@ mod tests {
         assert_eq!(decoded[0].title, "Notes — Kate");
         assert_eq!(decoded[0].icon, "kate");
         assert!((decoded[0].relevance - 0.95).abs() < 1e-6);
+    }
+
+    #[test]
+    fn ignored_device_names_include_skykde() {
+        assert!(is_ignored_device_name("LocalMaxxer virtual keyboard"));
+        assert!(is_ignored_device_name("SkyKDE virtual keyboard"));
+        assert!(!is_ignored_device_name("Razer BlackWidow"));
     }
 }

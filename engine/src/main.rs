@@ -135,6 +135,7 @@ fn model_state(s: &State, reason: &str) -> Json {
 }
 
 fn unload(s: &mut State) -> bool {
+    runtime::PRIME_STOP.store(true, Ordering::SeqCst);
     for flag in s.gens.values() {
         flag.store(true, Ordering::Relaxed);
     }
@@ -388,10 +389,20 @@ fn handle(msg: Json, state: &Shared) {
                 ipc::send(&error(id.as_deref(), "An image is being made right now. Stop it first."));
                 return;
             }
-            let mut s = lock(state);
-            unload(&mut s);
-            image::ACTIVE.store(false, Ordering::SeqCst);
-            ipc::send(&model_state(&s, "user").set("id", id.as_deref()));
+            let old = {
+                let mut s = lock(state);
+                let old = s.model.as_ref().map(|m| Arc::downgrade(&m.engine));
+                unload(&mut s);
+                image::ACTIVE.store(false, Ordering::SeqCst);
+                old
+            };
+            if let Some(old) = old {
+                let t0 = Instant::now();
+                while old.strong_count() > 0 && t0.elapsed() < Duration::from_secs(3) {
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+            }
+            ipc::send(&model_state(&lock(state), "user").set("id", id.as_deref()));
         }
 
         "image_load" => {
@@ -645,6 +656,7 @@ fn handle(msg: Json, state: &Shared) {
             let max_w = msg.num_of("max_width").unwrap_or(1280.0).clamp(320.0, 3840.0) as u32;
             std::thread::spawn(move || match desktop::capture_screen(max_w) {
                 Ok((w, h, mime, b64, backend)) => {
+                    let (sw, sh) = desktop::screen_size();
                     let data_url = format!("data:{mime};base64,{b64}");
                     ipc::send(
                         &Json::obj()
@@ -653,6 +665,8 @@ fn handle(msg: Json, state: &Shared) {
                             .set("ok", true)
                             .set("width", w)
                             .set("height", h)
+                            .set("screen_width", sw)
+                            .set("screen_height", sh)
                             .set("mime", mime)
                             .set("backend", backend)
                             .set("data_url", data_url),

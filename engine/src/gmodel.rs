@@ -3366,14 +3366,28 @@ impl GpuModel {
         let mut al_a = self.layer_pre(0, pos0, na);
         self.layer_readout(na);
         let mut sa = self.g.submit_flip()?;
+        let mut bank_swapped = false;
         self.swap_bank();
+        bank_swapped = !bank_swapped;
         self.g.barrier();
         self.prologue(tb, pos0 + na, h1b, h2b);
         self.tap_row = na;
         let mut al_b = self.layer_pre(0, pos0 + na, tb.len());
         self.layer_readout(tb.len());
-        let mut sb = self.g.submit_flip()?;
+        let sb_res = self.g.submit_flip();
+        let mut sb = match sb_res {
+            Ok(v) => v,
+            Err(e) => {
+                if bank_swapped {
+                    self.swap_bank();
+                }
+                self.pipe = false;
+                let _ = self.g.wait_all();
+                return Err(e);
+            }
+        };
         self.swap_bank();
+        bank_swapped = !bank_swapped;
         let result = (|| -> Result<(), String> {
             for l in 0..nl {
                 let t0 = Instant::now();
@@ -3390,6 +3404,7 @@ impl GpuModel {
                 }
                 sa = self.g.submit_flip()?;
                 self.swap_bank();
+                bank_swapped = !bank_swapped;
                 let t0 = Instant::now();
                 self.g.wait_slot(sb)?;
                 self.t_gpu += t0.elapsed().as_secs_f64();
@@ -3405,9 +3420,13 @@ impl GpuModel {
                 }
                 sb = self.g.submit_flip()?;
                 self.swap_bank();
+                bank_swapped = !bank_swapped;
             }
             Ok(())
         })();
+        if bank_swapped {
+            self.swap_bank();
+        }
         self.pipe = false;
         self.g.wait_all()?;
         result?;
@@ -3472,6 +3491,7 @@ impl GpuModel {
             }
             self.g.barrier();
         }
+        let mut step_err: Option<String> = None;
         for l in 0..c.n_layer {
             let al = self.layer_pre(l, pos0, n);
             if zs && self.dense[l] {
@@ -3480,7 +3500,10 @@ impl GpuModel {
                 continue;
             }
             if zs {
-                self.record_zs_moe(l, n)?;
+                if let Err(e) = self.record_zs_moe(l, n) {
+                    step_err = Some(e);
+                    break;
+                }
                 if self.late_run {
                     self.write_late(l, al, n);
                 } else {
@@ -3490,15 +3513,26 @@ impl GpuModel {
             }
             self.layer_readout(n);
             let t0 = Instant::now();
-            self.g.submit_wait()?;
+            if let Err(e) = self.g.submit_wait() {
+                step_err = Some(e);
+                break;
+            }
             self.t_gpu += t0.elapsed().as_secs_f64();
             let (mv, lv) = self.read_hout(n);
-            if n == 1 {
-                self.moe_single(l, &mv, &lv)?;
-            } else {
-                self.moe_batch(l, n, &mv, &lv)?;
+            let moe_res = if n == 1 { self.moe_single(l, &mv, &lv) } else { self.moe_batch(l, n, &mv, &lv) };
+            if let Err(e) = moe_res {
+                step_err = Some(e);
+                break;
             }
             self.ffn_back(l, al, n);
+        }
+        if let Some(e) = step_err {
+            self.defer_ple = false;
+            if zs || relayed {
+                self.g.reply_all();
+                let _ = self.g.submit_wait();
+            }
+            return Err(e);
         }
         let _ = (dm, x);
         if self.drafter.is_some() {
@@ -3512,15 +3546,26 @@ impl GpuModel {
         sess.pos += n;
         if !want_logits {
             if zs {
-                self.g.submit()?;
+                if let Err(e) = self.g.submit() {
+                    self.defer_ple = false;
+                    self.g.reply_all();
+                    let _ = self.g.submit_wait();
+                    return Err(e);
+                }
                 let served = self.serve_zs(n);
                 self.g.reply_all();
-                served?;
+                if let Err(e) = served {
+                    self.defer_ple = false;
+                    let _ = self.g.submit_wait();
+                    return Err(e);
+                }
             }
             let t0 = Instant::now();
-            self.g.submit_wait()?;
+            let wait_res = self.g.submit_wait();
             self.t_gpu += t0.elapsed().as_secs_f64();
             self.g.stage_done();
+            self.defer_ple = false;
+            wait_res?;
             if zs && self.zs_doomed() && self.zs_recover(sess, before, guarded)? {
                 return self.forward_inner(sess, toks, want_logits);
             }
@@ -3528,15 +3573,26 @@ impl GpuModel {
         }
         let k = self.record_head(n);
         if zs {
-            self.g.submit()?;
+            if let Err(e) = self.g.submit() {
+                self.defer_ple = false;
+                self.g.reply_all();
+                let _ = self.g.submit_wait();
+                return Err(e);
+            }
             let served = self.serve_zs(n);
             self.g.reply_all();
-            served?;
+            if let Err(e) = served {
+                self.defer_ple = false;
+                let _ = self.g.submit_wait();
+                return Err(e);
+            }
         }
         let t0 = Instant::now();
-        self.g.submit_wait()?;
+        let wait_res = self.g.submit_wait();
         self.t_gpu += t0.elapsed().as_secs_f64();
         self.g.stage_done();
+        self.defer_ple = false;
+        wait_res?;
         if zs && self.zs_doomed() && self.zs_recover(sess, before, guarded)? {
             return self.forward_inner(sess, toks, want_logits);
         }

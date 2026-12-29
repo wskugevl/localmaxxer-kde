@@ -766,8 +766,9 @@ pub fn retitled(page: &str) -> Option<usize> {
     if name.is_empty() || !twice {
         return None;
     }
-    let line = page[..at].rfind('\n').map(|i| i + 1).unwrap_or(at);
-    let above = page[..line.saturating_sub(1)].rfind('\n').map(|i| i + 1).unwrap_or(line);
+    let prev_nl = page[..at].rfind('\n');
+    let line = prev_nl.map(|i| i + 1).unwrap_or(at);
+    let above = prev_nl.and_then(|nl| page[..nl].rfind('\n').map(|i| i + 1)).unwrap_or(line);
     let opens = ["<section", "<div", "<article"].iter().any(|k| page[above..line].trim_start().starts_with(k)) && !page[above..line].contains("</");
     Some(if opens { above } else { line })
 }
@@ -1038,7 +1039,11 @@ pub fn mutters(raw: &str) -> Option<usize> {
     }
     let tail = raw[low..].to_lowercase().replace('\u{2019}', "'");
     MUTTERS.iter().any(|m| tail.contains(m)).then(|| {
-        let from = sentence(&raw[..low.max(1)]);
+        let mut cut = low.max(1).min(raw.len());
+        while cut < raw.len() && !raw.is_char_boundary(cut) {
+            cut += 1;
+        }
+        let from = sentence(&raw[..cut]);
         let inner = raw[from..].rfind([';', '(', ':']).map(|i| from + i).filter(|i| *i + 60 > raw.len() && *i > from + 20);
         inner.unwrap_or(from)
     })
@@ -2571,8 +2576,11 @@ pub fn listed_again(code: &str) -> Option<(usize, String)> {
     }
     let from = code[..end].rfind('\n')? + 1;
     let line = code[from..end].trim();
-    let pair = ["\",", "\":", "\" =>", "',", "':", "' =>"].iter().any(|p| line[..line.len().saturating_sub(1)].contains(p));
-    if line.len() < 8 || !line.ends_with(',') || !line.starts_with(['{', '[', '(', '"', '\'']) || !pair || !line.contains(char::is_alphabetic) {
+    let Some(stem) = line.strip_suffix(',') else {
+        return None;
+    };
+    let pair = ["\",", "\":", "\" =>", "',", "':", "' =>"].iter().any(|p| stem.contains(p));
+    if line.len() < 8 || !line.starts_with(['{', '[', '(', '"', '\'']) || !pair || !line.contains(char::is_alphabetic) {
         return None;
     }
     let pad = code[from..end].len() - code[from..end].trim_start().len();
@@ -2687,4 +2695,26 @@ pub fn plans(raw: &str) -> bool {
     let Some(rest) = ["let me ", "let's ", "i'll ", "i will ", "i'm going to ", "i am going to ", "first, let me ", "first let me ", "okay, let me ", "ok, let me ", "sure, let me ", "i need to ", "i should "].iter().find_map(|p| s.strip_prefix(*p)) else { return false };
     let rest = ["first ", "quickly ", "now ", "just "].iter().fold(rest, |r, w| r.strip_prefix(*w).unwrap_or(r));
     ["check", "look", "search", "open", "find", "get", "pull", "fetch", "verify", "see ", "read", "browse", "gather", "grab", "confirm", "dig", "double", "try", "review", "research"].iter().any(|v| rest.starts_with(v))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn utf8_helpers_do_not_panic_on_multibyte_french_and_emoji() {
+        // listed_again: line ending with multi-byte UTF-8 instead of ','
+        let _ = listed_again("const xs = [\n  \"café\",\n  \"thé\",\n  \"crème\",\n  \"très…\",\n  \"à\"\n  \"é");
+        let _ = listed_again("const xs = [\n  \"a\": \"é\",\n  \"b\": \"à\",\n  \"c\": \"ç\",\n  \"d\": \"🚀\"");
+
+        // mutters: short string (<= 30 bytes) starting with multi-byte UTF-8
+        let _ = mutters("— let's check café");
+        let _ = mutters("« let me recall »");
+        let _ = mutters("É let's be careful");
+        let _ = mutters("🚀 i'm not sure");
+
+        // retitled: minified HTML with multi-byte char directly before <h2>
+        let _ = retitled("<body>é<h2>Titre</h2><p>abc</p>é<h2>Titre</h2>");
+        let _ = retitled("<body>🚀<h2>Résumé</h2>…<h2>Résumé</h2>");
+    }
 }

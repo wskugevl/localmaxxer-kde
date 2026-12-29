@@ -92,9 +92,31 @@ void main() {
         KVP vr = kv_page(p.vc, kp, p.pt);
         uint vs = kvb + kh * p.hd;
         if (p.kvq == 0u) {
-            for (uint i = t; i < p.hd / 2u; i += 64) {
-                kr.v[dst + i] = packHalf2x16(vec2(buf[2u * i], buf[2u * i + 1u]));
-                vr.v[dst + i] = packHalf2x16(vec2(p.v.v[vs + 2u * i], p.v.v[vs + 2u * i + 1u]));
+            if (p.vnorm != 0u) {
+                float vss = 0.0;
+                for (uint i = t; i < p.hd; i += 64) {
+                    float vv = p.v.v[vs + i];
+                    vbuf[i] = vv;
+                    vss += vv * vv;
+                }
+                vss = subgroupAdd(vss);
+                barrier();
+                if (subgroupElect()) red[gl_SubgroupID] = vss;
+                barrier();
+                float vt = 0.0;
+                for (uint i = 0; i < gl_NumSubgroups; i++) vt += red[i];
+                float vscale = inversesqrt(vt / float(p.hd) + p.eps);
+                for (uint i = t; i < p.hd; i += 64) vbuf[i] *= vscale;
+                barrier();
+                for (uint i = t; i < p.hd / 2u; i += 64) {
+                    kr.v[dst + i] = packHalf2x16(vec2(buf[2u * i], buf[2u * i + 1u]));
+                    vr.v[dst + i] = packHalf2x16(vec2(vbuf[2u * i], vbuf[2u * i + 1u]));
+                }
+            } else {
+                for (uint i = t; i < p.hd / 2u; i += 64) {
+                    kr.v[dst + i] = packHalf2x16(vec2(buf[2u * i], buf[2u * i + 1u]));
+                    vr.v[dst + i] = packHalf2x16(vec2(p.v.v[vs + 2u * i], p.v.v[vs + 2u * i + 1u]));
+                }
             }
         } else {
             float vss = 0.0;

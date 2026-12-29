@@ -22,7 +22,7 @@ enum Mem {
 
 const ARENA_CHUNK: u64 = 1 << 30;
 const STAGING: u64 = 64 << 20;
-const RELAYS: u32 = 256;
+const RELAYS: u32 = 512;
 const SHIPS: u32 = 64;
 pub const MANY: usize = 6;
 
@@ -968,6 +968,7 @@ impl Gpu {
         let t0 = std::time::Instant::now();
         unsafe {
             self.dev.end_command_buffer(self.cmd).map_err(|e| e.to_string())?;
+            self.recording = false;
             let cbs = [self.cmd];
             match self.relay.as_mut().filter(|r| r.hold > 0) {
                 Some(r) => {
@@ -984,7 +985,6 @@ impl Gpu {
             }
         }
         self.t_submit += t0.elapsed().as_secs_f64();
-        self.recording = false;
         self.pending = true;
         self.mvi_cache = None;
         Ok(())
@@ -1009,6 +1009,7 @@ impl Gpu {
         r.count += 1;
         unsafe {
             self.dev.end_command_buffer(self.cmd).map_err(|e| e.to_string())?;
+            self.recording = false;
             let (cbs, on, at, stage, to, next) = ([self.cmd], [r.heard], [r.hold], [vk::PipelineStageFlags::ALL_COMMANDS], [r.told], [r.count]);
             let held = r.hold > 0;
             let mut line = vk::TimelineSemaphoreSubmitInfo::default().signal_semaphore_values(&next);
@@ -1026,6 +1027,7 @@ impl Gpu {
             r.hold = r.count;
             self.dev.reset_command_buffer(self.cmd, vk::CommandBufferResetFlags::empty()).map_err(|e| e.to_string())?;
             self.dev.begin_command_buffer(self.cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).map_err(|e| e.to_string())?;
+            self.recording = true;
         }
         self.t_submit += t0.elapsed().as_secs_f64();
         self.mvi_cache = None;
@@ -1039,6 +1041,7 @@ impl Gpu {
         r.count += 1;
         unsafe {
             self.dev.end_command_buffer(self.cmd).map_err(|e| e.to_string())?;
+            self.recording = false;
             let (cbs, on, at, stage, to, next) = ([self.cmd], [r.heard], [r.hold], [vk::PipelineStageFlags::ALL_COMMANDS], [r.told], [r.count]);
             let held = r.hold > 0;
             let mut line = vk::TimelineSemaphoreSubmitInfo::default().signal_semaphore_values(&next);
@@ -1056,6 +1059,7 @@ impl Gpu {
             r.hold = 0;
             self.dev.reset_command_buffer(self.cmd, vk::CommandBufferResetFlags::empty()).map_err(|e| e.to_string())?;
             self.dev.begin_command_buffer(self.cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).map_err(|e| e.to_string())?;
+            self.recording = true;
         }
         self.t_submit += t0.elapsed().as_secs_f64();
         self.mvi_cache = None;
@@ -1068,6 +1072,7 @@ impl Gpu {
         let r = self.relay.as_mut().ok_or("no relay on this system")?;
         unsafe {
             self.dev.end_command_buffer(self.cmd).map_err(|e| e.to_string())?;
+            self.recording = false;
             let cbs = [self.cmd];
             let si = [vk::SubmitInfo::default().command_buffers(&cbs)];
             self.dev.queue_submit(self.queue, &si, vk::Fence::null()).map_err(|e| e.to_string())?;
@@ -1077,6 +1082,7 @@ impl Gpu {
             r.hold = mark;
             self.dev.reset_command_buffer(self.cmd, vk::CommandBufferResetFlags::empty()).map_err(|e| e.to_string())?;
             self.dev.begin_command_buffer(self.cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).map_err(|e| e.to_string())?;
+            self.recording = true;
         }
         self.t_submit += t0.elapsed().as_secs_f64();
         self.mvi_cache = None;

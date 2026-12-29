@@ -457,6 +457,10 @@ pub fn kde_doctor() -> String {
     imp::kde_doctor()
 }
 
+pub fn screen_size() -> (i32, i32) {
+    imp::screen_size()
+}
+
 pub fn capture_screen(max_width: u32) -> Result<(i32, i32, String, String, String), String> {
     imp::capture_screen(max_width)
 }
@@ -467,7 +471,7 @@ fn focused() -> Option<Item> {
 
 fn in_terminal() -> bool {
     let t = LAST_TITLE.lock().unwrap_or_else(|e| e.into_inner()).to_lowercase();
-    ["terminal", "bash", "konsole", "xterm", "zsh", "alacritty", "kitty"].iter().any(|w| t.contains(w))
+    ["terminal", "bash", "fish", "konsole", "yakuake", "console", "kgx", "tilix", "wezterm", "foot", "ghostty", "xterm", "zsh", "alacritty", "kitty"].iter().any(|w| t.contains(w))
 }
 
 fn front() -> (isize, String) {
@@ -537,10 +541,32 @@ fn raise_new(before: &[(isize, String)]) -> bool {
 fn risky_open(target: &str) -> bool {
     let l = target.trim().trim_matches('"').to_lowercase();
     let base = l.rsplit(['\\', '/']).next().unwrap_or(&l).to_string();
-    if ["sh", "bash", "zsh", "sudo", "terminal", "konsole", "xterm", "kitty", "alacritty", "rm", "dd", "mkfs", "gparted"].contains(&base.as_str()) {
+    if ["sh", "bash", "zsh", "fish", "sudo", "terminal", "konsole", "yakuake", "console", "kgx", "tilix", "wezterm", "foot", "ghostty", "xterm", "kitty", "alacritty", "rm", "dd", "mkfs", "gparted"].contains(&base.as_str()) {
         return true;
     }
     [".sh", ".run", ".appimage", ".bin", ".py", ".js"].iter().any(|e| base.ends_with(e))
+}
+
+fn canonical_combo(parts: &[String]) -> String {
+    let mut norm: Vec<String> = parts
+        .iter()
+        .map(|p| {
+            let low = p.trim().to_ascii_lowercase();
+            match low.as_str() {
+                "control" | "ctrl" => "ctrl".to_string(),
+                "option" | "alt" => "alt".to_string(),
+                "shift" => "shift".to_string(),
+                "win" | "windows" | "super" | "meta" | "cmd" | "command" => "win".to_string(),
+                "del" | "delete" => "delete".to_string(),
+                "return" | "enter" => "enter".to_string(),
+                "escape" | "esc" => "esc".to_string(),
+                _ => low,
+            }
+        })
+        .collect();
+    norm.sort_unstable();
+    norm.dedup();
+    norm.join("+")
 }
 
 pub fn act(c: &ToolCall) -> Result<String, String> {
@@ -572,7 +598,7 @@ pub fn act(c: &ToolCall) -> Result<String, String> {
             let pressed = button == "left" && count == 1 && it.as_ref().map(imp::press).unwrap_or(false);
             if !pressed {
                 imp::input_ready("pointer")?;
-                imp::click(x, y, button, count);
+                imp::click(x, y, button, count)?;
             }
             match it.filter(|i| !i.name.trim().is_empty()) {
                 Some(i) => format!("Clicked {} \"{}\".", i.role, i.name.chars().take(60).collect::<String>()),
@@ -586,20 +612,23 @@ pub fn act(c: &ToolCall) -> Result<String, String> {
                 return Err("this is a command window, where typed text can run commands. Tell the user the exact command with ask, then repeat with confirmed=true.".into());
             }
             let mut placed = false;
-            if num(c, "id").is_some() {
+            let has_id = arg(c, "id").map(|v| !v.trim().is_empty()).unwrap_or(false);
+            if has_id {
                 let ((x, y), it) = target(c, "id", "x", "y")?;
                 if it.as_ref().map(|i| i.password).unwrap_or(false) {
                     return Err("that is a password field; the user types passwords themselves".into());
                 }
                 placed = it.as_ref().map(|i| imp::insert(i, text)).unwrap_or(false);
                 if !placed {
-                    imp::click(x, y, "left", 1);
+                    imp::click(x, y, "left", 1)?;
                     settle(120);
                 }
+            } else if focused().map(|i| i.password).unwrap_or(false) {
+                return Err("that is a password field; the user types passwords themselves".into());
             }
             if !placed {
                 imp::input_ready("text")?;
-                imp::type_text(text);
+                imp::type_text(text)?;
             }
             if enter {
                 if let Err(e) = imp::input_ready("keys") {
@@ -607,7 +636,7 @@ pub fn act(c: &ToolCall) -> Result<String, String> {
                 }
                 settle(60);
                 if let Some(k) = imp::vk_of("enter") {
-                    imp::chord(&[k]);
+                    imp::chord(&[k])?;
                 }
             }
             format!("Typed {} characters{}.", text.chars().count(), if enter { " and pressed Enter" } else { "" })
@@ -615,29 +644,29 @@ pub fn act(c: &ToolCall) -> Result<String, String> {
         "key" | "keys" | "hotkey" => {
             let steps = key_steps(arg(c, "keys").or(arg(c, "text")).unwrap_or(""))?;
             let spec = imp::adapt_keys(&steps.iter().map(|g| g.join("+")).collect::<Vec<_>>().join(", "));
-            let low = spec.to_lowercase().replace(' ', "");
-            if low == "alt+f4" || low == "cmd+q" {
+            let canon_steps: Vec<String> = steps.iter().map(|g| canonical_combo(g)).collect();
+            if canon_steps.iter().any(|cs| cs == "alt+f4" || cs == "q+win") {
                 return shut("");
             }
-            if ["win", "win+r", "win+s", "win+q", "win+e", "ctrl+esc", "cmd+space"].contains(&low.as_str()) {
+            if canon_steps.iter().any(|cs| matches!(cs.as_str(), "win" | "r+win" | "s+win" | "e+win" | "ctrl+esc" | "space+win")) {
                 return Err("shortcuts to find or start things are not needed: use action open with the name of the app, file, folder or website".into());
             }
-            if (low.contains("shift+delete") || low.contains("shift+del")) && !confirmed {
+            if canon_steps.iter().any(|cs| cs.contains("delete") && cs.contains("shift")) && !confirmed {
                 return Err(format!("{spec} can delete things for good. Ask the user first, then repeat with confirmed=true."));
             }
-            let parts: Vec<String> = low.split(['+', ',']).map(str::to_string).collect();
+            let parts: Vec<String> = canon_steps.iter().flat_map(|cs| cs.split('+').map(str::to_string)).collect();
             if !confirmed {
                 let f = focused();
                 let in_text = f.as_ref().map(|i| matches!(i.role, "field" | "document")).unwrap_or(false);
-                if parts.iter().any(|p| p == "delete" || p == "del") && !in_text {
+                if parts.iter().any(|p| p == "delete") && !in_text {
                     return Err("Delete outside a text box can delete files or items. Ask the user first, then repeat with confirmed=true.".into());
                 }
-                if parts.iter().any(|p| p == "enter" || p == "return" || p == "space") {
+                if parts.iter().any(|p| p == "enter" || p == "space") {
                     if let Some(w) = f.as_ref().and_then(|i| if matches!(i.role, "field" | "document") { None } else { risky_name(&i.name) }) {
                         return Err(format!("the focused control \"{}\" could {w} something. Ask the user first, then repeat with confirmed=true.", f.map(|i| i.name).unwrap_or_default()));
                     }
                 }
-                if in_terminal() && parts.iter().any(|p| p == "enter" || p == "return") {
+                if in_terminal() && parts.iter().any(|p| p == "enter") {
                     return Err("pressing Enter in a command window runs a command. Ask the user first, then repeat with confirmed=true.".into());
                 }
             }
@@ -650,7 +679,7 @@ pub fn act(c: &ToolCall) -> Result<String, String> {
                 if k > 0 {
                     settle(70);
                 }
-                imp::chord(&vks);
+                imp::chord(&vks)?;
             }
             format!("Pressed {spec}.")
         }
@@ -661,20 +690,20 @@ pub fn act(c: &ToolCall) -> Result<String, String> {
             };
             let amount = num(c, "amount").unwrap_or(3).clamp(-30, 30);
             imp::input_ready("scroll")?;
-            imp::wheel(x, y, amount);
+            imp::wheel(x, y, amount)?;
             format!("Scrolled {amount} at {x},{y}.")
         }
         "drag" => {
             imp::input_ready("pointer")?;
             let (a, _) = target(c, "id", "x", "y")?;
             let (b, _) = target(c, "to_id", "to_x", "to_y")?;
-            imp::drag(a, b);
+            imp::drag(a, b)?;
             format!("Dragged from {},{} to {},{}.", a.0, a.1, b.0, b.1)
         }
         "move" => {
             imp::input_ready("pointer")?;
             let ((x, y), _) = target(c, "id", "x", "y")?;
-            imp::move_to(x, y);
+            imp::move_to(x, y)?;
             format!("Moved the pointer to {x},{y}.")
         }
         "open" => {
@@ -818,5 +847,29 @@ pub fn tool(c: &ToolCall) -> ToolOut {
             ToolOut { ok: true, model: text.clone(), title, detail: first, path: None, added: 0, removed: 0 }
         }
         Err(e) => ToolOut::err("Computer action not done", e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn canonical_combo_normalizes_order_and_aliases() {
+        assert_eq!(canonical_combo(&["f4".into(), "alt".into()]), "alt+f4");
+        assert_eq!(canonical_combo(&["Meta".into(), "r".into()]), "r+win");
+        assert_eq!(canonical_combo(&["super".into(), "r".into()]), "r+win");
+        assert_eq!(canonical_combo(&["del".into(), "shift".into()]), "delete+shift");
+        assert_eq!(canonical_combo(&["Delete".into(), "Shift".into()]), "delete+shift");
+        assert_eq!(canonical_combo(&["Control".into(), "Escape".into()]), "ctrl+esc");
+    }
+
+    #[test]
+    fn risky_open_catches_kde_terminals() {
+        assert!(risky_open("fish"));
+        assert!(risky_open("yakuake"));
+        assert!(risky_open("console"));
+        assert!(risky_open("/usr/bin/fish"));
+        assert!(!risky_open("dolphin"));
     }
 }

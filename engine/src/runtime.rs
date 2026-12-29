@@ -2266,6 +2266,15 @@ fn wait_until(rx: &std::sync::mpsc::Receiver<AgentMsg>, call: &str, cancel: &Ato
     }
 }
 
+fn is_affirmative(text: &str) -> bool {
+    let t = text.trim().to_lowercase();
+    if t.is_empty() {
+        return false;
+    }
+    const NEG: [&str; 16] = ["no", "non", "nope", "nah", "stop", "cancel", "annule", "annuler", "deny", "refuse", "dont", "don't", "never", "jamais", "pas", "n"];
+    !t.split(|c: char| !c.is_alphanumeric() && c != '\'').any(|w| NEG.contains(&w))
+}
+
 fn skip_tool(id: &str, cid: &str, call: &tokenizer::ToolCall, title: &str, model_text: &str) -> tools::ToolOut {
     ipc::send(&Json::obj().set("type", "tool_call").set("id", id).set("call", cid).set("name", call.name.as_str()).set("kind", tools::kind(&call.name)).set("label", tools::label(&call.name)).set("args", args_json(call)));
     ipc::send(&Json::obj().set("type", "tool_result").set("id", id).set("call", cid).set("ok", false).set("title", title).set("detail", "").set("model", model_text).set("ms", 0u64));
@@ -2283,11 +2292,12 @@ fn args_json(c: &tokenizer::ToolCall) -> Json {
 fn run_tool(id: &str, cid: &str, room: usize, call: &tokenizer::ToolCall, cfg: &tools::AgentCfg, always: &mut std::collections::HashSet<String>, rx: &std::sync::mpsc::Receiver<AgentMsg>, cancel: &AtomicBool, focus: &str) -> tools::ToolOut {
     let base = || Json::obj().set("id", id).set("call", cid).set("name", call.name.as_str()).set("kind", tools::kind(&call.name)).set("label", tools::label(&call.name)).set("args", args_json(call));
     ipc::send(&base().set("type", "tool_call"));
-    if tools::needs_approval(call, cfg) && !always.contains(&call.name) {
+    let is_upload = call.name == "browser" && tools::arg(call, "action").map(|a| a.trim().eq_ignore_ascii_case("upload")).unwrap_or(false);
+    if tools::needs_approval(call, cfg) && (is_upload || !always.contains(&call.name)) {
         ipc::send(&base().set("type", "tool_ask").set("preview", tools::preview(call, cfg)));
         match wait_for(rx, cid, cancel) {
             Some(AgentMsg::Decision { allow: true, always: a, .. }) => {
-                if a {
+                if a && !is_upload {
                     always.insert(call.name.clone());
                 }
             }
@@ -2786,9 +2796,12 @@ pub fn generate_agent(engine: Arc<Engine>, id: String, mut messages: Vec<ChatMes
                 ran += 1;
                 let told = o.model.clone();
                 if cfg.pc && call.name == "ask" {
-                    agreed = o.ok;
+                    agreed = o.ok && is_affirmative(&o.detail);
                 }
                 if cfg.pc && call.name == "computer" {
+                    if tools::arg(call, "confirmed").is_some() {
+                        agreed = false;
+                    }
                     if o.ok {
                         let looked = matches!(tools::arg(call, "action").unwrap_or("look").trim().to_lowercase().as_str(), "look" | "wait" | "move");
                         worked = worked || !looked;

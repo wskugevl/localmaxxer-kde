@@ -359,7 +359,7 @@ fn alias(c: &ToolCall, cfg: &AgentCfg) -> ToolCall {
             None => mk("search_files", vec![("pattern", Some(a("name").unwrap_or_else(|| "*".into()))), ("path", a("path"))]),
         },
         "shell" => match a("command").filter(|t| !t.trim().is_empty()) {
-            Some(cmd) => mk("run_shell_command", vec![("command", Some(cmd)), ("directory", a("dir")), ("background", a("background")), ("timeout_seconds", a("timeout"))]),
+            Some(cmd) => mk("run_shell_command", vec![("command", Some(cmd)), ("directory", a("dir").or_else(|| a("directory"))), ("background", a("background")), ("timeout_seconds", a("timeout").or_else(|| a("timeout_seconds")))]),
             None if a("task").is_some() => mk("background_output", vec![("task_id", a("task"))]),
             None => mk("run_shell_command", Vec::new()),
         },
@@ -599,9 +599,32 @@ fn fold(s: String) -> String {
     s
 }
 
+fn canonical_or_ancestor(p: &Path) -> PathBuf {
+    let norm = normalize(p);
+    let mut cur = norm.as_path();
+    let mut tail = Vec::new();
+    loop {
+        if let Ok(real) = std::fs::canonicalize(cur) {
+            let mut out = real;
+            for part in tail.into_iter().rev() {
+                out.push(part);
+            }
+            return out;
+        }
+        let Some(name) = cur.file_name() else {
+            return norm;
+        };
+        let Some(parent) = cur.parent() else {
+            return norm;
+        };
+        tail.push(name.to_os_string());
+        cur = parent;
+    }
+}
+
 fn under(dir: &Path, p: &Path) -> bool {
-    let a = fold(p.to_string_lossy().into_owned());
-    let b = fold(normalize(dir).to_string_lossy().into_owned());
+    let a = fold(canonical_or_ancestor(p).to_string_lossy().into_owned());
+    let b = fold(canonical_or_ancestor(dir).to_string_lossy().into_owned());
     a == b || a.starts_with(&(b.trim_end_matches(['\\', '/']).to_string() + std::path::MAIN_SEPARATOR_STR))
 }
 
@@ -845,6 +868,9 @@ fn human(n: u64) -> String {
 }
 
 fn read_text(p: &Path) -> Result<String, String> {
+    if std::fs::metadata(p).map_err(|e| format!("{}: {e}", p.display()))?.len() > 20 << 20 {
+        return Err("the file is larger than 20 MB".into());
+    }
     let bytes = std::fs::read(p).map_err(|e| format!("{}: {e}", p.display()))?;
     if bytes.len() > 20 << 20 {
         return Err("the file is larger than 20 MB".into());
@@ -985,18 +1011,42 @@ fn edit_file(c: &ToolCall, cfg: &AgentCfg) -> Result<ToolOut, String> {
     Ok(o)
 }
 
+/// Case-insensitive glob: `*` and `?` never cross `/`; `**/` spans zero or more whole
+/// directories; a trailing `**` matches everything below. Bottom-up DP in O(|pat| · |s|²)
+/// worst case (only for `**` rows), no recursion, no exponential backtracking.
 fn glob_match(pat: &[u8], s: &[u8]) -> bool {
-    match (pat.first(), s.first()) {
-        (None, None) => true,
-        (Some(b'*'), _) if pat.get(1) == Some(&b'*') => {
-            let rest = if pat.get(2) == Some(&b'/') { &pat[3..] } else { &pat[2..] };
-            (0..=s.len()).any(|i| (i == 0 || s[i - 1] == b'/') && glob_match(rest, &s[i..])) || glob_match(rest, s)
+    let (pl, sl) = (pat.len(), s.len());
+    let w = sl + 1;
+    let mut dp = vec![false; (pl + 1) * w];
+    dp[pl * w + sl] = true;
+    for pi in (0..pl).rev() {
+        let double = pat[pi] == b'*' && pat.get(pi + 1) == Some(&b'*');
+        if double && pi + 2 == pl {
+            for si in 0..=sl {
+                dp[pi * w + si] = true;
+            }
+            continue;
         }
-        (Some(b'*'), _) => (0..=s.len()).take_while(|&i| i == 0 || s[i - 1] != b'/').any(|i| glob_match(&pat[1..], &s[i..])),
-        (Some(b'?'), Some(c)) if *c != b'/' => glob_match(&pat[1..], &s[1..]),
-        (Some(p), Some(c)) if p.to_ascii_lowercase() == c.to_ascii_lowercase() => glob_match(&pat[1..], &s[1..]),
-        _ => false,
+        let rest = if double { if pat.get(pi + 2) == Some(&b'/') { pi + 3 } else { pi + 2 } } else { pi + 1 };
+        // For `**`: any_after[si] = exists i in si+1..=sl with s[i-1] == '/' && dp[rest][i].
+        let mut any_after = false;
+        for si in (0..=sl).rev() {
+            let v = if double {
+                if si < sl && s[si] == b'/' && dp[rest * w + si + 1] {
+                    any_after = true;
+                }
+                dp[rest * w + si] || any_after
+            } else {
+                match pat[pi] {
+                    b'*' => dp[rest * w + si] || (si < sl && s[si] != b'/' && dp[pi * w + si + 1]),
+                    b'?' => si < sl && s[si] != b'/' && dp[rest * w + si + 1],
+                    p => si < sl && p.eq_ignore_ascii_case(&s[si]) && dp[rest * w + si + 1],
+                }
+            };
+            dp[pi * w + si] = v;
+        }
     }
+    dp[0]
 }
 
 const SKIP_DIRS: [&str; 9] = [".git", "node_modules", "target", ".venv", "venv", "__pycache__", "dist", "build", ".next"];
@@ -1135,31 +1185,95 @@ fn shell_cmd(command: &str) -> Command {
     c
 }
 
+fn signal_group(pid: u32, sig: &str) {
+    let _ = Command::new("kill").args([sig, &format!("-{pid}")]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
+}
+
 fn kill_tree(child: &mut std::process::Child) -> bool {
-    let pid = child.id().to_string();
-    let _ = Command::new("kill").args(["-TERM", &format!("-{pid}")]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
+    signal_group(child.id(), "-TERM");
     child.kill().is_ok() || child.try_wait().map(|s| s.is_some()).unwrap_or(false)
+}
+
+/// Kill the whole process group (TERM, then KILL after 150 ms) and reap the leader so no zombie is left.
+fn kill_and_reap(child: &mut std::process::Child) {
+    let pid = child.id();
+    kill_tree(child);
+    std::thread::sleep(Duration::from_millis(150));
+    signal_group(pid, "-KILL");
+    let _ = child.wait();
+}
+
+/// Join a pump thread, but give up after `deadline` (a detached grandchild may keep the pipe open forever).
+fn join_until(h: std::thread::JoinHandle<()>, deadline: Instant) {
+    while !h.is_finished() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    if h.is_finished() {
+        let _ = h.join();
+    }
+}
+
+/// Decode as much valid UTF-8 as possible from `pending`, keeping an incomplete trailing
+/// sequence (0–3 bytes) for the next read; invalid bytes become U+FFFD.
+fn drain_utf8(pending: &mut Vec<u8>) -> String {
+    let mut out = String::new();
+    loop {
+        match std::str::from_utf8(pending) {
+            Ok(t) => {
+                out.push_str(t);
+                pending.clear();
+                return out;
+            }
+            Err(e) => {
+                let ok = e.valid_up_to();
+                out.push_str(std::str::from_utf8(&pending[..ok]).unwrap_or_default());
+                match e.error_len() {
+                    None => {
+                        pending.drain(..ok);
+                        return out;
+                    }
+                    Some(bad) => {
+                        out.push('\u{FFFD}');
+                        pending.drain(..ok + bad);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn push_capped(buf: &Arc<Mutex<String>>, text: &str) {
+    if text.is_empty() {
+        return;
+    }
+    let mut b = buf.lock().unwrap_or_else(|e| e.into_inner());
+    b.push_str(text);
+    if b.len() > 2 << 20 {
+        let cut = b.len() - (1 << 20);
+        let mut k = cut;
+        while !b.is_char_boundary(k) {
+            k += 1;
+        }
+        b.drain(..k);
+    }
 }
 
 fn pump(mut r: impl Read + Send + 'static, buf: Arc<Mutex<String>>) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
         let mut chunk = [0u8; 8192];
+        let mut pending: Vec<u8> = Vec::with_capacity(8196);
         loop {
             match r.read(&mut chunk) {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
-                    let mut b = buf.lock().unwrap_or_else(|e| e.into_inner());
-                    b.push_str(&String::from_utf8_lossy(&chunk[..n]));
-                    if b.len() > 2 << 20 {
-                        let cut = b.len() - (1 << 20);
-                        let mut k = cut;
-                        while !b.is_char_boundary(k) {
-                            k += 1;
-                        }
-                        b.drain(..k);
-                    }
+                    pending.extend_from_slice(&chunk[..n]);
+                    let text = drain_utf8(&mut pending);
+                    push_capped(&buf, &text);
                 }
             }
+        }
+        if !pending.is_empty() {
+            push_capped(&buf, &String::from_utf8_lossy(&pending));
         }
     })
 }
@@ -1242,13 +1356,14 @@ fn shell(c: &ToolCall, cfg: &AgentCfg) -> Result<ToolOut, String> {
             break Some(s);
         }
         if t0.elapsed() > limit {
-            kill_tree(&mut child);
+            kill_and_reap(&mut child);
             break None;
         }
         std::thread::sleep(Duration::from_millis(30));
     };
-    let _ = h1.join();
-    let _ = h2.join();
+    let grace = Instant::now() + if status.is_some() { Duration::from_secs(2) } else { Duration::from_millis(500) };
+    join_until(h1, grace);
+    join_until(h2, grace);
     let text = out.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let secs = t0.elapsed().as_secs_f64();
     let (code, note) = match status {
@@ -1367,4 +1482,107 @@ pub fn lookups(ask: &str, most: usize) -> usize {
     }
     let count = low.split(|c: char| !c.is_alphanumeric()).filter_map(|w| w.parse::<usize>().ok()).find(|n| (2..=10).contains(n));
     count.map(|n| n + 1).unwrap_or(2).clamp(1, most.max(1))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn g(p: &str, s: &str) -> bool {
+        glob_match(p.as_bytes(), s.as_bytes())
+    }
+
+    #[test]
+    fn glob_double_star_cases() {
+        assert!(g("src/**", "src/a.rs"));
+        assert!(g("src/**", "src/x/y/z.ts"));
+        assert!(!g("src/**", "lib/a.rs"));
+        assert!(g("**/*.rs", "main.rs"));
+        assert!(g("**/*.rs", "engine/src/tools.rs"));
+        assert!(!g("**/*.rs", "engine/src/tools.ts"));
+        assert!(g("a/**/b/*.ts", "a/b/x.ts"));
+        assert!(g("a/**/b/*.ts", "a/q/r/b/x.ts"));
+        assert!(!g("a/**/b/*.ts", "a/q/r/b/c/x.ts"));
+        assert!(g("a/**/b/*.txt", "a/1/b/n.txt"));
+        assert!(g("*.RS", "main.rs"));
+        assert!(!g("*.rs", "src/main.rs"));
+        assert!(g("src/?.rs", "src/a.rs"));
+        assert!(!g("src/?.rs", "src/ab.rs"));
+        assert!(g("**", "anything/at/all"));
+    }
+
+    #[test]
+    fn glob_pathological_is_fast() {
+        let s = "a".repeat(200);
+        let t0 = Instant::now();
+        assert!(!g("*a*a*a*a*a*a*a*a*b", &s));
+        assert!(!g("**/**/**/**/**/x", &"a/".repeat(60)));
+        assert!(t0.elapsed() < Duration::from_millis(10), "took {:?}", t0.elapsed());
+    }
+
+    #[test]
+    fn utf8_split_across_reads_is_rebuilt() {
+        let text = "héllo €uro 😀";
+        let bytes = text.as_bytes();
+        let mut out = String::new();
+        let mut pending = Vec::new();
+        for b in bytes {
+            pending.push(*b);
+            out.push_str(&drain_utf8(&mut pending));
+        }
+        assert!(pending.is_empty());
+        assert_eq!(out, text);
+        assert!(!out.contains('\u{FFFD}'));
+        let mut bad = vec![b'a', 0xff, b'b', 0xe2, 0x82];
+        let first = drain_utf8(&mut bad);
+        assert_eq!(first, "a\u{FFFD}b");
+        assert_eq!(bad, vec![0xe2, 0x82]);
+        bad.push(0xac);
+        assert_eq!(drain_utf8(&mut bad), "€");
+    }
+
+    #[test]
+    fn pump_rebuilds_split_utf8() {
+        struct Two(Vec<Vec<u8>>);
+        impl Read for Two {
+            fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+                if self.0.is_empty() {
+                    return Ok(0);
+                }
+                let c = self.0.remove(0);
+                out[..c.len()].copy_from_slice(&c);
+                Ok(c.len())
+            }
+        }
+        let e = "€".as_bytes();
+        let buf = Arc::new(Mutex::new(String::new()));
+        pump(Two(vec![vec![b'x', e[0]], vec![e[1], e[2], b'y']]), Arc::clone(&buf)).join().unwrap();
+        assert_eq!(&*buf.lock().unwrap(), "x€y");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_escape_requires_approval() {
+        let base = std::env::temp_dir().join(format!("lmx-tools-test-{}", std::process::id()));
+        let ws = base.join("ws");
+        let outside = base.join("secret.txt");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(&outside, "secret").unwrap();
+        let link = ws.join("escape.txt");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+
+        let cfg = AgentCfg::new(ws.clone());
+        assert!(!inside(&cfg, &link));
+        let call = ToolCall { name: "read".into(), args: vec![("path".into(), "escape.txt".into())] };
+        assert!(needs_approval(&call, &cfg));
+
+        let real_inside = ws.join("ok.txt");
+        std::fs::write(&real_inside, "ok").unwrap();
+        assert!(inside(&cfg, &real_inside));
+        let ok_call = ToolCall { name: "read".into(), args: vec![("path".into(), "ok.txt".into())] };
+        assert!(!needs_approval(&ok_call, &cfg));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

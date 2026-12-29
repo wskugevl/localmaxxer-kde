@@ -380,6 +380,7 @@ impl Shared<'_> {
             let got = c.stdout.take().map(|mut o| o.read_exact(&mut buf.slice_mut()[..n]).is_ok()).unwrap_or(false);
             refused(&mut c);
             if got && print(&buf.slice()[..n]) == *want {
+                unshare_if_hardlinked(&self.path)?;
                 let f = os::open_write_raw(&self.path).map_err(|e| disk_word(&e))?;
                 self.write(&f, i, buf)?;
                 f.sync_all().map_err(|e| disk_word(&e))?;
@@ -576,23 +577,52 @@ fn fetch(p: &Part, dir: &Path, board: &Board) -> Result<(), String> {
     Err(format!("{} did not match its fingerprint twice, so it was deleted. Press Try again.", p.name))
 }
 
+fn unshare_if_hardlinked(path: &Path) -> Result<bool, String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if fs::metadata(path).map(|m| m.nlink() > 1).unwrap_or(false) {
+            let tmp = side(path, ".unshare");
+            fs::copy(path, &tmp).map_err(|e| disk_word(&e))?;
+            let tf = OpenOptions::new().write(true).open(&tmp).map_err(|e| disk_word(&e))?;
+            tf.sync_all().map_err(|e| disk_word(&e))?;
+            drop(tf);
+            fs::rename(&tmp, path).map_err(|e| disk_word(&e))?;
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn manifest_files_json(parts: &[Part], ready: &[bool]) -> Vec<Json> {
+    parts
+        .iter()
+        .enumerate()
+        .filter(|(j, _)| ready.get(*j).copied().unwrap_or(false))
+        .map(|(_, q)| Json::obj().set("file", q.name.as_str()).set("bytes", q.bytes as f64).set("sha256", q.sha.as_str()))
+        .collect()
+}
+
 fn work(job: &Job, board: &Board) -> Result<(), String> {
     fs::create_dir_all(&job.dir).map_err(|e| format!("LocalMaxxer could not write to {}: {e}", job.dir.display()))?;
     let list = job.dir.join("manifest.json");
     let known: Vec<(String, u64, String)> = read_json(&list)
         .and_then(|j| Some(j.get("files")?.as_arr()?.iter().filter_map(|f| Some((f.str_of("file")?.to_string(), f.num_of("bytes")? as u64, f.str_of("sha256")?.to_string()))).collect()))
         .unwrap_or_default();
-    let mut good: Vec<Json> = Vec::new();
-    for p in &job.parts {
-        let had = !job.recheck && known.iter().any(|k| k.0 == p.name && k.1 == p.bytes && k.2 == p.sha) && size(&job.dir.join(&p.name)) == p.bytes;
+    let mut ready: Vec<bool> = job
+        .parts
+        .iter()
+        .map(|p| !job.recheck && known.iter().any(|k| k.0 == p.name && k.1 == p.bytes && k.2 == p.sha) && size(&job.dir.join(&p.name)) == p.bytes)
+        .collect();
+    for (idx, p) in job.parts.iter().enumerate() {
+        let had = ready[idx];
         if had {
             board.done.fetch_add(p.bytes, Ordering::Relaxed);
         } else {
             fetch(p, &job.dir, board)?;
-        }
-        good.push(Json::obj().set("file", p.name.as_str()).set("bytes", p.bytes as f64).set("sha256", p.sha.as_str()));
-        if !had {
-            let j = Json::obj().set("repo", job.repo.as_str()).set("revision", job.revision.as_str()).set("files", good.clone());
+            ready[idx] = true;
+            let good = manifest_files_json(&job.parts, &ready);
+            let j = Json::obj().set("repo", job.repo.as_str()).set("revision", job.revision.as_str()).set("files", good);
             swap_in(&list, j.to_string().as_bytes()).map_err(|e| disk_word(&e))?;
         }
     }
@@ -633,5 +663,44 @@ pub fn run(file: &Path) -> i32 {
             last_word(&job, &board, "error", Some(&e));
             1
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn hardlink_unshare_protects_sibling_and_manifest_preserves_ready_shards() {
+        use std::os::unix::fs::MetadataExt;
+        let base = std::env::temp_dir().join(format!("lmx-fetch-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let sib = base.join("sibling.gguf");
+        let dst = base.join("target.gguf");
+        fs::write(&sib, b"ORIGINAL_SIBLING_DATA").unwrap();
+        fs::hard_link(&sib, &dst).unwrap();
+        assert_eq!(fs::metadata(&sib).unwrap().ino(), fs::metadata(&dst).unwrap().ino());
+        assert_eq!(fs::metadata(&dst).unwrap().nlink(), 2);
+
+        let broke = unshare_if_hardlinked(&dst).unwrap();
+        assert!(broke);
+        assert_ne!(fs::metadata(&sib).unwrap().ino(), fs::metadata(&dst).unwrap().ino());
+        assert_eq!(fs::metadata(&dst).unwrap().nlink(), 1);
+        fs::write(&dst, b"REPAIRED_TARGET_DATA!").unwrap();
+        assert_eq!(fs::read(&sib).unwrap(), b"ORIGINAL_SIBLING_DATA");
+        assert!(!unshare_if_hardlinked(&dst).unwrap());
+
+        let parts = vec![
+            Part { name: "weights-00001.gguf".into(), url: String::new(), bytes: 100, sha: "a".repeat(64) },
+            Part { name: "engram-00002.gguf".into(), url: String::new(), bytes: 200, sha: "b".repeat(64) },
+        ];
+        let files = manifest_files_json(&parts, &[true, true]);
+        assert_eq!(files.len(), 2);
+        assert_eq!(files[0].str_of("file"), Some("weights-00001.gguf"));
+        assert_eq!(files[1].str_of("file"), Some("engram-00002.gguf"));
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

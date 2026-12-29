@@ -13,6 +13,10 @@ pub fn kde_doctor() -> String {
     kde_wayland::doctor_report()
 }
 
+pub fn screen_size() -> (i32, i32) {
+    kde_wayland::screen_size()
+}
+
 pub fn capture_screen(max_width: u32) -> Result<(i32, i32, String, String, String), String> {
     let s = kde_wayland::capture_screen(max_width)?;
     Ok((s.orig_w, s.orig_h, s.mime, s.data_b64, s.backend))
@@ -738,43 +742,53 @@ pub fn insert(it: &Item, text: &str) -> bool {
     .unwrap_or(false)
 }
 
-pub fn move_to(x: i32, y: i32) {
+pub fn move_to(x: i32, y: i32) -> Result<(), String> {
     if kde_wayland::active() {
-        kde_wayland::move_to(x, y);
+        kde_wayland::move_to(x, y)
+    } else {
+        Ok(())
     }
 }
 
-pub fn click(x: i32, y: i32, which: &str, count: u32) {
+pub fn click(x: i32, y: i32, which: &str, count: u32) -> Result<(), String> {
     if kde_wayland::active() {
-        kde_wayland::click(x, y, which, count);
+        kde_wayland::click(x, y, which, count)
+    } else {
+        Ok(())
     }
 }
 
-pub fn drag(a: (i32, i32), b: (i32, i32)) {
+pub fn drag(a: (i32, i32), b: (i32, i32)) -> Result<(), String> {
     if kde_wayland::active() {
-        kde_wayland::drag(a, b);
+        kde_wayland::drag(a, b)
+    } else {
+        Ok(())
     }
 }
 
-pub fn wheel(x: i32, y: i32, amount: i32) {
+pub fn wheel(x: i32, y: i32, amount: i32) -> Result<(), String> {
     if kde_wayland::active() {
-        kde_wayland::wheel(x, y, amount);
+        kde_wayland::wheel(x, y, amount)
+    } else {
+        Ok(())
     }
 }
 
-pub fn type_text(s: &str) {
+pub fn type_text(s: &str) -> Result<(), String> {
     if let Some(it) = super::text_target() {
         if insert(&it, s) {
-            return;
+            return Ok(());
         }
     }
     if kde_wayland::active() && kde_wayland::uinput_available() {
-        let _ = kde_wayland::type_text(s, super::in_terminal_pub());
-        return;
+        return kde_wayland::type_text(s, super::in_terminal_pub());
     }
     if let Some(it) = super::focused_item() {
-        insert(&it, s);
+        if insert(&it, s) {
+            return Ok(());
+        }
     }
+    Err("could not type text into the focused control".into())
 }
 
 pub fn adapt_keys(spec: &str) -> String {
@@ -821,9 +835,11 @@ pub fn vk_of(name: &str) -> Option<Key> {
     })
 }
 
-pub fn chord(keys: &[Key]) {
+pub fn chord(keys: &[Key]) -> Result<(), String> {
     if kde_wayland::active() && kde_wayland::uinput_available() {
-        let _ = kde_wayland::chord(keys);
+        kde_wayland::chord(keys)
+    } else {
+        Ok(())
     }
 }
 
@@ -976,7 +992,7 @@ pub fn close(title: &str) -> Result<(String, bool), String> {
         }
         *lock(&TARGET) = Some(acc.clone());
         let keys: Vec<Key> = ["alt", "f4"].iter().filter_map(|k| vk_of(k)).collect();
-        chord(&keys);
+        let _ = chord(&keys);
     }
     let mut gone = false;
     for _ in 0..16 {
