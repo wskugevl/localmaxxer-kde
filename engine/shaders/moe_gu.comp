@@ -48,12 +48,14 @@ void main() {
         ag[i] = 0.0;
         au[i] = 0.0;
     }
+    uint kg = p.kind & 0xFFFFu;
+    uint ku = (p.kind >> 16) != 0u ? (p.kind >> 16) : kg;
     float v[8];
     for (uint k0 = 0u; k0 < p.cols; k0 += 32u) {
         if (wrow < p.rows) {
-            dec8x(gw, p.grid, p.kind, p.cols, wrow, k0, part, v);
+            dec8x(gw, p.grid, kg, p.cols, wrow, k0, part, v);
             for (uint e = 0u; e < 8u; e++) wg_s[(part * 8u + e) * 64u + lr] = v[e];
-            dec8x(uw, p.grid, p.kind, p.cols, wrow, k0, part, v);
+            dec8x(uw, p.grid, ku, p.cols, wrow, k0, part, v);
             for (uint e = 0u; e < 8u; e++) wu_s[(part * 8u + e) * 64u + lr] = v[e];
         } else {
             for (uint e = 0u; e < 8u; e++) {

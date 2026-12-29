@@ -43,14 +43,92 @@ export const VARIANTS: VariantSpec[] = [
   {
     model: 'qwen4-35b-a3b',
     id: 'ud_iq2_xxs',
-    label: 'Compact 2-bit',
-    note: 'UD-IQ2_XXS from Unsloth, made for 16 GB RAM',
+    label: 'Compact 2-bit (UD3.5)',
+    note: 'UD-IQ2_XXS (UD 3.5) from Unsloth, smallest 16 GB RAM build',
     repo: 'unsloth/Qwen4-35B-A3B-GGUF',
-    revision: '252c8a4e6592fd0e6e9a603f0230eb55eddcbe5c',
+    revision: 'b068eeccbecff93347583944ec4d42bca763b8ce',
     dir: 'unsloth-UD-IQ2_XXS',
     files: [
-      { path: 'UD-IQ2_XXS/Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf', bytes: 11876524128, sha256: 'a3279790ac5ed52479275f9d7877f473f98261620541184d51a46d4414e2cc3b' },
+      { path: 'UD-IQ2_XXS/Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf', bytes: 12396617824, sha256: 'ec9685f94d5e0340e5a13c1064d6aaaf0b595fc7720ac4c2bc808fc5a5d5fa80' },
       { path: 'UD-IQ2_XXS/Qwen4-35B-A3B-UD-IQ2_XXS-00002-of-00002.gguf', bytes: 11520258240, sha256: '419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4' },
+    ],
+  },
+  {
+    model: 'qwen4-35b-a3b',
+    id: 'ud_iq2_xs',
+    label: 'Balanced 2-bit (UD3.5)',
+    note: 'UD-IQ2_XS (UD 3.5) from Unsloth, best 16 GB RAM balance',
+    repo: 'unsloth/Qwen4-35B-A3B-GGUF',
+    revision: 'b068eeccbecff93347583944ec4d42bca763b8ce',
+    dir: 'unsloth-UD-IQ2_XS',
+    files: [
+      { path: 'UD-IQ2_XS/Qwen4-35B-A3B-UD-IQ2_XS-00001-of-00002.gguf', bytes: 12999819360, sha256: 'b8c795d710b3c5c52a2546948237c2816d2b968ac1555ff6e357e85b265fbbad' },
+      { path: 'UD-IQ2_XS/Qwen4-35B-A3B-UD-IQ2_XS-00002-of-00002.gguf', bytes: 11520258240, sha256: '419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4' },
+    ],
+  },
+  {
+    model: 'qwen4-35b-a3b',
+    id: 'ud_q2_k_xl',
+    label: 'High 2-bit · IQ3 (UD3.5)',
+    note: 'UD-Q2_K_XL (UD 3.5) from Unsloth (IQ3 experts, tight on 16 GB RAM)',
+    repo: 'unsloth/Qwen4-35B-A3B-GGUF',
+    revision: 'b068eeccbecff93347583944ec4d42bca763b8ce',
+    dir: 'unsloth-UD-Q2_K_XL',
+    files: [
+      { path: 'UD-Q2_K_XL/Qwen4-35B-A3B-UD-Q2_K_XL-00001-of-00002.gguf', bytes: 16161538144, sha256: 'ba1ed0ef5fb65487e798b3cda07960e525329a6de4f99370507962f0cf124e70' },
+      { path: 'UD-Q2_K_XL/Qwen4-35B-A3B-UD-Q2_K_XL-00002-of-00002.gguf', bytes: 11520258240, sha256: '419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4' },
+    ],
+  },
+  {
+    model: 'qwen4-35b-a3b',
+    id: 'ud_iq3_xxs',
+    label: 'Compact 3-bit (UD3.5)',
+    note: 'UD-IQ3_XXS (UD 3.5) from Unsloth, made for 24 GB RAM',
+    repo: 'unsloth/Qwen4-35B-A3B-GGUF',
+    revision: 'b068eeccbecff93347583944ec4d42bca763b8ce',
+    dir: 'unsloth-UD-IQ3_XXS',
+    files: [
+      { path: 'UD-IQ3_XXS/Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf', bytes: 17301864544, sha256: '0a55bfdb706aef740d138c4d1c4c0ac19ca4d715eaf5c37523bb0a028edc20e4' },
+      { path: 'UD-IQ3_XXS/Qwen4-35B-A3B-UD-IQ3_XXS-00002-of-00002.gguf', bytes: 11520258240, sha256: '419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4' },
+    ],
+  },
+  {
+    model: 'qwen4-35b-a3b',
+    id: 'ud_iq2_xs_ablit',
+    label: 'Balanced 2-bit · Uncensored (UD3.5)',
+    note: 'Abliterated UD-IQ2_XS (UD 3.5) from SC117 — near-identical to standard, no guardrails',
+    repo: 'SC117/Qwen4-35B-A3B-abliterated-UD-GGUF',
+    revision: 'bcecd41730a26cb047d276ed1597d60eeeff0214',
+    dir: 'sc117-UD-IQ2_XS-abliterated',
+    files: [
+      { path: 'UD-IQ2_XS/Qwen4-35B-A3B-abliterated-UD-IQ2_XS-00001-of-00002.gguf', bytes: 12999819360, sha256: 'ada8fa5ac4ee0bd63a40026d8f85ca94ed90a6b63a195d634783d03918bc8f01' },
+      { path: 'UD-IQ2_XS/Qwen4-35B-A3B-abliterated-UD-IQ2_XS-00002-of-00002.gguf', bytes: 11520258240, sha256: '419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4' },
+    ],
+  },
+  {
+    model: 'qwen4-35b-a3b',
+    id: 'ud_q2_k_xl_ablit',
+    label: 'High 2-bit · IQ3 Uncensored (UD3.5)',
+    note: 'Abliterated UD-Q2_K_XL (UD 3.5) from SC117 — near-identical to standard, no guardrails',
+    repo: 'SC117/Qwen4-35B-A3B-abliterated-UD-GGUF',
+    revision: 'bcecd41730a26cb047d276ed1597d60eeeff0214',
+    dir: 'sc117-UD-Q2_K_XL-abliterated',
+    files: [
+      { path: 'UD-Q2_K_XL/Qwen4-35B-A3B-abliterated-UD-Q2_K_XL-00001-of-00002.gguf', bytes: 16161538144, sha256: 'e06c3110cdf164b0e6cb7149174133a2f79c99bec81fd9b334fa2bfe3d1e2951' },
+      { path: 'UD-Q2_K_XL/Qwen4-35B-A3B-abliterated-UD-Q2_K_XL-00002-of-00002.gguf', bytes: 11520258240, sha256: '419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4' },
+    ],
+  },
+  {
+    model: 'qwen4-35b-a3b',
+    id: 'ud_iq3_xxs_ablit',
+    label: 'Compact 3-bit · Uncensored (UD3.5)',
+    note: 'Abliterated UD-IQ3_XXS (UD 3.5) from SC117 — near-identical to standard, no guardrails',
+    repo: 'SC117/Qwen4-35B-A3B-abliterated-UD-GGUF',
+    revision: 'bcecd41730a26cb047d276ed1597d60eeeff0214',
+    dir: 'sc117-UD-IQ3_XXS-abliterated',
+    files: [
+      { path: 'UD-IQ3_XXS/Qwen4-35B-A3B-abliterated-UD-IQ3_XXS-00001-of-00002.gguf', bytes: 17301864544, sha256: '55d3ffd175c5bfa4518a0fe3ae424c355b2979b995b0c30f94a783a377be012d' },
+      { path: 'UD-IQ3_XXS/Qwen4-35B-A3B-abliterated-UD-IQ3_XXS-00002-of-00002.gguf', bytes: 11520258240, sha256: '419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4' },
     ],
   },
   {
@@ -618,6 +696,52 @@ export class Downloads extends EventEmitter {
     this.tell(s);
   }
 
+  private async reuseSiblingFiles(v: VariantSpec): Promise<number> {
+    const modelDir = path.join(this.root(), v.model);
+    const targetDir = this.dirOf(v);
+    const entries = await fsp.readdir(modelDir, { withFileTypes: true }).catch(() => [] as fs.Dirent[]);
+    const existing = ownManifest(await fsp.readFile(path.join(targetDir, 'manifest.json'), 'utf8').catch(() => ''));
+    const kept = existing ? [...existing.files] : [];
+    let reused = 0;
+    let changed = false;
+    for (const f of v.files) {
+      const dstName = nameOf(f);
+      const dst = path.join(targetDir, dstName);
+      if ((await size(dst)) === f.bytes) continue;
+      for (const ent of entries) {
+        if (!ent.isDirectory()) continue;
+        const sibDir = path.join(modelDir, ent.name);
+        if (sibDir === targetDir) continue;
+        const m = ownManifest(await fsp.readFile(path.join(sibDir, 'manifest.json'), 'utf8').catch(() => ''));
+        if (!m) continue;
+        const hit = m.files.find((x) => x.sha256 === f.sha256 && x.bytes === f.bytes && typeof x.file === 'string' && x.file === path.basename(x.file));
+        if (!hit) continue;
+        const src = path.join(sibDir, hit.file);
+        if ((await size(src)) !== f.bytes) continue;
+        try {
+          await fsp.rm(dst, { force: true }).catch(() => {});
+          await fsp.link(src, dst);
+          const idx = kept.findIndex((x) => x.file === dstName);
+          const rec = { file: dstName, bytes: f.bytes, sha256: f.sha256 };
+          if (idx >= 0) kept[idx] = rec;
+          else kept.push(rec);
+          reused += f.bytes;
+          changed = true;
+          break;
+        } catch {
+          // Cross-device or unsupported filesystem: fall back to HTTP download.
+        }
+      }
+    }
+    if (changed) {
+      const next: Manifest = { repo: v.repo, revision: v.revision, files: kept };
+      const tmp = path.join(targetDir, 'manifest.json.tmp');
+      await fsp.writeFile(tmp, JSON.stringify(next, null, 1));
+      await fsp.rename(tmp, path.join(targetDir, 'manifest.json'));
+    }
+    return reused;
+  }
+
   async start(model: string, variant: string, recheck = false): Promise<void> {
     const v = this.find(model, variant);
     if (!v || this.live.has(key(v))) return;
@@ -634,7 +758,8 @@ export class Downloads extends EventEmitter {
     const fail = async (msg: string, room: DlState['room'] = null) => this.finish(l, 'error', msg, room);
     try {
       await fsp.mkdir(this.dirOf(v), { recursive: true });
-      const need = Math.max(0, s.total - s.done) + (v.spare ?? 0);
+      const reused = recheck ? 0 : await this.reuseSiblingFiles(v);
+      const need = Math.max(0, s.total - s.done - reused) + (v.spare ?? 0);
       const st = await fsp.statfs(this.dirOf(v));
       const free = Number(st.bavail) * Number(st.bsize);
       if (free < need + 1e9) {

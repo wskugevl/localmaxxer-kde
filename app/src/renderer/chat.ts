@@ -1,5 +1,5 @@
 import { AgentSettings, Bench, ExternalBackendCfg, ExternalBackendPatch, ExternalProvider, GoogleQuotaUsage, HwReport, ModelRec, Plan, WakeWordStatus, newId, on, request, send } from './api.js';
-import { tiers as sharedTiers, myTier, withBits, wontFit } from './tiers.js';
+import { tiers as sharedTiers, isAbliterated, myTier, withBits, wontFit } from './tiers.js';
 import { FileRef, drop as dropFiles, fileChip, forModel, fromDataUrl, ingest, missing as filesMissing, prefetch } from './files.js';
 import { EngineMsg, Step, ToolHandlers, agentHistory, type TurnNote, fileOf, patchToolGroup, patchToolRow, summary as stepSummary, toolGroup, toolRow } from './agent.js';
 import { clear, fmt, h, icon, logo, pcMark, fitRow, PC, KEY } from './dom.js';
@@ -1841,9 +1841,11 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     const b = ctx.plan.budget;
     const avail = ctx.plan.models.filter((m) => variantsOf(m.id).length > 0 || downloaded.has(m.id));
     const pcRam = ctx.hw.ram.installed_gb ?? ctx.hw.ram.total_gb;
+    const showAblit = store.load<boolean>('showAbliterated', false);
+    const hasAblitActive = variantsOf('qwen4-35b-a3b').some((v) => isAbliterated(v.variant) && v.status !== 'missing');
     const tiers = (): HTMLElement[] => {
       const mine = myTier(pcRam);
-      const TIERS = [...sharedTiers()].sort((a, b) => Number(b.ram === mine) - Number(a.ram === mine));
+      const TIERS = [...sharedTiers({ includeAbliterated: showAblit || hasAblitActive })].sort((a, b) => Number(b.ram === mine) - Number(a.ram === mine));
       const head = (ram: number, title: string): HTMLElement => {
         if (ram === mine) return h('div', { class: 'm-group tier-head' }, title, h('span', { class: 'badge accent' }, `This ${PC}`));
         const b = h('button', { class: 'm-group tier-head tier-fold', type: 'button', 'aria-expanded': String(openTiers.has(ram)), onclick: () => {
@@ -1861,12 +1863,15 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
           const m = ctx.plan.models.find((x) => x.id === id);
           if (!m || !vid) return null;
           const v = variantsOf(id).find((x) => x.variant === vid);
+          const ablit = isAbliterated(vid);
+          if (ablit && !showAblit && (!v || v.status === 'missing')) return null;
           const no = v?.status === 'done' ? null : wontFit(id, vid, { ram: pcRam, vram: g?.vram_gb ?? 0 });
           const fits = !no;
+          const baseSub = v ? `${fmt(v.total / 1e9, 1)} GB${v.status === 'done' ? ' · downloaded' : ' download'}` : '';
           return h('div', { class: 'card tier-row' },
             h('div', { class: 'tier-main' },
-              h('div', { class: 'tier-name' }, h('span', null, m.name), h('span', { class: 'tier-ver' }, v?.label ?? vid)),
-              h('div', { class: 'tier-sub' }, no ?? (v ? `${fmt(v.total / 1e9, 1)} GB${v.status === 'done' ? ' · downloaded' : ' download'}` : '')),
+              h('div', { class: 'tier-name' }, h('span', null, m.name), h('span', { class: 'tier-ver' }, v?.label ?? vid), ablit ? h('span', { class: 'badge' }, 'Uncensored') : null),
+              h('div', { class: 'tier-sub' }, no ?? (ablit ? `${baseSub} · near-identical, no guardrails (SC117)` : baseSub)),
             ),
             rowActions(m, vid, fits),
           );
@@ -2100,6 +2105,16 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
         })(),
       ),
       sec('models', 'layers', 'Models',
+        h('div', { class: 'card set-card' },
+          setRow(
+            'Uncensored (abliterated) variants',
+            'Optional SC117 UD 3.5 builds — near-identical to the standard quants (same architecture, speed, and shared 11.5 GB engram), just with refusal guardrails removed.',
+            h('button', {
+              class: `switch ${showAblit ? 'on' : ''}`, role: 'switch', 'aria-checked': String(showAblit), type: 'button',
+              onclick: () => { store.save('showAbliterated', !showAblit); renderModels(); },
+            }, h('span', { class: 'knob' })),
+          ),
+        ),
         ...tiers(),
       ),
       sec('voice', 'mic', 'Voice',

@@ -73,6 +73,8 @@ void main() {
         }
     }
 
+    uint kg = p.kind & 0xFFFFu;
+    uint ku = (p.kind >> 16) != 0u ? (p.kind >> 16) : kg;
     float wv[32];
     for (uint k0 = 0u; k0 < p.cols; k0 += 32u) {
         uint j_sub = k0 >> 5;
@@ -81,14 +83,14 @@ void main() {
         uint dst_a = row_loc * SA;
         if (tid < 64u) {
             if (wrow < p.rows) {
-                xdec32(p.kind, gw, p.grid, wrow, p.cols, j_sub, wv);
+                xdec32(kg, gw, p.grid, wrow, p.cols, j_sub, wv);
                 [[unroll]] for (uint e = 0u; e < 32u; e++) ag_sh[dst_a + e] = to_f16(wv[e]);
             } else {
                 [[unroll]] for (uint e = 0u; e < 32u; e++) ag_sh[dst_a + e] = float16_t(0.0);
             }
         } else {
             if (wrow < p.rows) {
-                xdec32(p.kind, uw, p.grid, wrow, p.cols, j_sub, wv);
+                xdec32(ku, uw, p.grid, wrow, p.cols, j_sub, wv);
                 [[unroll]] for (uint e = 0u; e < 32u; e++) au_sh[dst_a + e] = to_f16(wv[e]);
             } else {
                 [[unroll]] for (uint e = 0u; e < 32u; e++) au_sh[dst_a + e] = float16_t(0.0);

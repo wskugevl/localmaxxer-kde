@@ -36,9 +36,11 @@ void main() {
     uint nsub = p.cols / 32u;
     float g = 0.0;
     float u = 0.0;
+    uint kg = p.kind & 0xFFFFu;
+    uint ku = (p.kind >> 16) != 0u ? (p.kind >> 16) : kg;
     for (uint j = gl_LocalInvocationID.x; j < nsub; j += 64u) {
-        g += xsub(p.kind, gw, p.grid, r, p.cols, j, p.x, 0u);
-        u += xsub(p.kind, uw, p.grid, r, p.cols, j, p.x, 0u);
+        g += xsub(kg, gw, p.grid, r, p.cols, j, p.x, 0u);
+        u += xsub(ku, uw, p.grid, r, p.cols, j, p.x, 0u);
     }
     g = subgroupAdd(g);
     u = subgroupAdd(u);

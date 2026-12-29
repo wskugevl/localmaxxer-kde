@@ -671,7 +671,7 @@ impl Model {
             return vec![0f32; hid];
         }
         let pool = pool::get();
-        let qm = if kernels::needs_q8(gate_w.ty) && !kernels::k_path(gate_w.ty, hid) { Some(kernels::quantize(m)) } else { None };
+        let qm = if (kernels::needs_q8(gate_w.ty) || kernels::needs_q8(up_w.ty)) && !(kernels::k_path(gate_w.ty, hid) && kernels::k_path(up_w.ty, hid)) { Some(kernels::quantize(m)) } else { None };
         let qk = if kernels::k_path(gate_w.ty, hid) && kernels::k_path(up_w.ty, hid) { Some(kernels::quantize_k(m)) } else { None };
         let eb: Vec<Option<[Vec<f32>; 3]>> = idx.iter().map(|&e| self.bias3(l, e)).collect();
         let mut mid = vec![0f32; ne * ff];
@@ -747,7 +747,7 @@ impl Model {
             }
         }
         let kp = kernels::k_path(gate_w.ty, hid) && kernels::k_path(up_w.ty, hid);
-        let qx: Vec<Option<kernels::Q8Act>> = (0..n_tok).map(|t| if used[t] && !kp && kernels::needs_q8(gate_w.ty) { Some(kernels::quantize(&ms[t * hid..(t + 1) * hid])) } else { None }).collect();
+        let qx: Vec<Option<kernels::Q8Act>> = (0..n_tok).map(|t| if used[t] && !kp && (kernels::needs_q8(gate_w.ty) || kernels::needs_q8(up_w.ty)) { Some(kernels::quantize(&ms[t * hid..(t + 1) * hid])) } else { None }).collect();
         let qxk: Vec<Option<kernels::Q8K>> = (0..n_tok).map(|t| if used[t] && kp { Some(kernels::quantize_k(&ms[t * hid..(t + 1) * hid])) } else { None }).collect();
         let mut offs = Vec::with_capacity(groups.len());
         let mut np = 0usize;

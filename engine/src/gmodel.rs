@@ -150,7 +150,7 @@ pub struct GpuModel {
     warm_stop: Arc<std::sync::atomic::AtomicBool>,
     cold: u32,
     exp_sizes: Vec<[usize; 3]>,
-    exp_kind: Vec<[u32; 2]>,
+    exp_kind: Vec<[u32; 3]>,
     moe_x: Vec<bool>,
     grid: u64,
     pub hits: u64,
@@ -243,6 +243,11 @@ unsafe impl Sync for GpuModel {}
 
 fn groups(n: usize, per: usize) -> u32 {
     n.div_ceil(per) as u32
+}
+
+#[inline]
+fn pack_gu(kg: u32, ku: u32) -> u32 {
+    if kg == ku { kg } else { kg | (ku << 16) }
 }
 
 impl GpuModel {
@@ -605,10 +610,10 @@ impl GpuModel {
             exp_sizes.push([ex[0].len(), ex[1].len(), ex[2].len()]);
             let ty = cpu.expert_types(moe_l(l));
             match (gpu_kind(ty[0]), gpu_kind(ty[1]), gpu_kind(ty[2])) {
-                (Some(a), Some(b), Some(d)) if a == b => exp_kind.push([a, d]),
+                (Some(a), Some(b), Some(d)) => exp_kind.push([a, b, d]),
                 _ => {
                     gpu_exp = false;
-                    exp_kind.push([0, 0]);
+                    exp_kind.push([0, 0, 0]);
                 }
             }
         }
@@ -1043,10 +1048,10 @@ impl GpuModel {
     fn pick_moe(&mut self) -> Result<(), String> {
         let (h, ff, nu) = (self.dm.h, self.dm.ff, self.dm.nu.clamp(1, 8));
         let forced = std::env::var("LMX_MOEK").ok();
-        let mut pick: HashMap<[u32; 2], bool> = HashMap::new();
+        let mut pick: HashMap<[u32; 3], bool> = HashMap::new();
         for l in 0..self.exp_kind.len() {
             let k = self.exp_kind[l];
-            if k == [0, 0] || pick.contains_key(&k) {
+            if k == [0, 0, 0] || pick.contains_key(&k) {
                 continue;
             }
             let x = h <= 3072 && match forced.as_deref() {
@@ -1066,7 +1071,8 @@ impl GpuModel {
 
     fn time_moe(&mut self, l: usize, h: usize, ff: usize, nu: usize) -> Result<(f64, f64), String> {
         let [gs, us, _] = self.exp_sizes[l];
-        let [kg, kd] = self.exp_kind[l];
+        let [kg, ku, kd] = self.exp_kind[l];
+        let kgu = pack_gu(kg, ku);
         let cls = self.layer_class[l];
         let pool: Vec<u64> = self.slots.iter().zip(&self.slot_class).filter(|(_, c)| **c == cls).map(|(s, _)| s.0).take(64).collect();
         if pool.is_empty() {
@@ -1092,7 +1098,7 @@ impl GpuModel {
             let t = Instant::now();
             for r in 0..reps {
                 let tr = ta + ((r % batches) * nu * 32) as u64;
-                let p = Push::new().addr(tr).addr(xa).addr(ha).addr(tr).u32(h as u32).u32(ff as u32).u32(0).addr(grid).u32(kg).addr(eb).u32(act).u32(lne);
+                let p = Push::new().addr(tr).addr(xa).addr(ha).addr(tr).u32(h as u32).u32(ff as u32).u32(0).addr(grid).u32(kgu).addr(eb).u32(act).u32(lne);
                 if x {
                     g.dispatch2("moe1_gux", &p, ff.div_ceil(8) as u32, nu as u32);
                 } else {
@@ -1527,7 +1533,8 @@ impl GpuModel {
         let ho = self.ho;
         let (hh, meta) = (self.s("hh"), self.s("meta"));
         let [gs, us, _] = self.exp_sizes[l];
-        let [kg, kd] = self.exp_kind[l];
+        let [kg, ku, kd] = self.exp_kind[l];
+        let kgu = pack_gu(kg, ku);
         let mut tab: Vec<u32> = Vec::with_capacity(hits.len() * 8);
         for &(slot, w) in hits {
             let base = self.slots[slot].0;
@@ -1540,7 +1547,7 @@ impl GpuModel {
         self.g.copy(self.hin.1, (ho.meta * 4) as u64, meta.b, 0, (tab.len() * 4) as u64);
         self.g.barrier();
         let x = self.moe_x.get(l).copied().unwrap_or(false);
-        let p = Push::new().addr(meta.a).addr(m).addr(hh.a).addr(meta.a).u32(h as u32).u32(ff as u32).u32(0).addr(self.grid).u32(kg).addr(ext.0).u32(ext.1).u32(ext.2);
+        let p = Push::new().addr(meta.a).addr(m).addr(hh.a).addr(meta.a).u32(h as u32).u32(ff as u32).u32(0).addr(self.grid).u32(kgu).addr(ext.0).u32(ext.1).u32(ext.2);
         if x {
             self.g.dispatch2("moe1_gux", &p, ff.div_ceil(8) as u32, hits.len() as u32);
         } else {
@@ -1742,7 +1749,8 @@ impl GpuModel {
     fn run_experts(&mut self, l: usize, n: usize, both: Option<B>) {
         let dm = self.dm;
         let (m, bh, yx) = (self.s("m"), self.s("bh"), self.s("yexp"));
-        let [kg, kd] = self.exp_kind[l];
+        let [kg, ku, kd] = self.exp_kind[l];
+        let kgu = pack_gu(kg, ku);
         let grid = self.grid;
         let x = self.moe_x.get(l).copied().unwrap_or(false);
         let nx = self.use_moen_x(l);
@@ -1752,7 +1760,7 @@ impl GpuModel {
             let p = Push::new().addr(tab.a).addr(o.a).u32(n as u32).u32(dm.nu as u32).u32(ts as u32);
             self.g.dispatch("share1", &p, 1);
             self.g.barrier();
-            let p = Push::new().addr(o.a).addr(m.a).addr(o.at(512)).addr(bh.a).u32(dm.h as u32).u32(dm.ff as u32).addr(grid).u32(kg).addr(self.ebias).u32(self.act_mode()).u32((l * dm.ne) as u32);
+            let p = Push::new().addr(o.a).addr(m.a).addr(o.at(512)).addr(bh.a).u32(dm.h as u32).u32(dm.ff as u32).addr(grid).u32(kgu).addr(self.ebias).u32(self.act_mode()).u32((l * dm.ne) as u32);
             if nx {
                 self.g.dispatch2("moen_gux", &p, groups(dm.ff, 16), (n * dm.nu) as u32);
             } else {
@@ -1769,7 +1777,7 @@ impl GpuModel {
         let alone = if both.is_some() { 0 } else { n };
         for t in 0..alone {
             let tb = tab.a + (t * ts * 4) as u64;
-            let p = Push::new().addr(tb + 32).addr(m.at(t * dm.h)).addr(bh.at(t * dm.nu * dm.ff)).addr(tb).u32(dm.h as u32).u32(dm.ff as u32).u32(1).addr(grid).u32(kg).addr(self.ebias).u32(self.act_mode()).u32((l * dm.ne) as u32);
+            let p = Push::new().addr(tb + 32).addr(m.at(t * dm.h)).addr(bh.at(t * dm.nu * dm.ff)).addr(tb).u32(dm.h as u32).u32(dm.ff as u32).u32(1).addr(grid).u32(kgu).addr(self.ebias).u32(self.act_mode()).u32((l * dm.ne) as u32);
             if x {
                 self.g.dispatch2("moe1_gux", &p, dm.ff.div_ceil(8) as u32, dm.nu as u32);
             } else {
@@ -1844,7 +1852,7 @@ impl GpuModel {
         }
         self.g.submit_wait()?;
         let (both, tab) = self.zs.as_ref().map(|z| (z.both, z.tab)).unwrap();
-        if let (true, Some(l)) = (self.share > 0 && dm.nu <= 8, self.exp_kind.iter().position(|k| *k != [0, 0])) {
+        if let (true, Some(l)) = (self.share > 0 && dm.nu <= 8, self.exp_kind.iter().position(|k| *k != [0, 0, 0])) {
             let [gs, us, _] = self.exp_sizes[l];
             let cls = self.layer_class[l];
             let pool: Vec<u64> = self.slots.iter().zip(&self.slot_class).filter(|(_, c)| **c == cls).map(|(s, _)| s.0).take(ZT / 2 * dm.nu).collect();
@@ -2005,7 +2013,7 @@ impl GpuModel {
         let (ya, yb) = self.g.buffer(y_bytes)?;
         let (_, hh_rb, hh_ptr) = self.g.readback_buffer(hh_bytes)?;
         let (_, y_rb, y_ptr) = self.g.readback_buffer(y_bytes)?;
-        let mut seen: Vec<[u32; 2]> = Vec::new();
+        let mut seen: Vec<[u32; 3]> = Vec::new();
         let act = self.act_mode();
         let eb = self.ebias;
         let grid = self.grid;
@@ -2016,11 +2024,12 @@ impl GpuModel {
         let meta_bytes_len = ((pw_off + total_pairs) * 4) as u64;
         let (meta_a, meta_b) = self.g.buffer(meta_bytes_len)?;
         for l in 0..self.exp_kind.len() {
-            let [kg, kd] = self.exp_kind[l];
-            if [kg, kd] == [0, 0] || seen.contains(&[kg, kd]) {
+            let [kg, ku, kd] = self.exp_kind[l];
+        let kgu = pack_gu(kg, ku);
+            if [kg, ku, kd] == [0, 0, 0] || seen.contains(&[kg, ku, kd]) {
                 continue;
             }
-            seen.push([kg, kd]);
+            seen.push([kg, ku, kd]);
             let [gs, us, ds] = self.exp_sizes[l];
             let slot_sz = (gs + us + ds).next_multiple_of(256);
             let mut blob = vec![0u8; pcs.len() * slot_sz];
@@ -2063,7 +2072,7 @@ impl GpuModel {
                 g.fill_u32(hhb, hh_bytes, 0);
                 g.fill_u32(yb, y_bytes, 0);
                 g.barrier();
-                let pg = Push::new().addr(meta_a).addr(xa).addr(pairs_a).addr(hha).u32(dm.h as u32).u32(dm.ff as u32).addr(grid).u32(kg).addr(eb).u32(act).u32((l * dm.ne) as u32);
+                let pg = Push::new().addr(meta_a).addr(xa).addr(pairs_a).addr(hha).u32(dm.h as u32).u32(dm.ff as u32).addr(grid).u32(kgu).addr(eb).u32(act).u32((l * dm.ne) as u32);
                 g.dispatch2(if cm { "moe_gux_cm" } else { "moe_gu" }, &pg, groups(dm.ff, 64), pcs.len() as u32);
                 g.barrier();
                 let pd = Push::new().addr(meta_a).addr(hha).addr(ya).addr(pw_a).u32(dm.ff as u32).u32(dm.h as u32).addr(grid).u32(kd).addr(eb).u32(act).u32((l * dm.ne) as u32);
@@ -2078,8 +2087,8 @@ impl GpuModel {
             };
             let (hh_ref, y_ref) = run_moe(&mut self.g, false)?;
             let (hh_cm, y_cm) = run_moe(&mut self.g, true)?;
-            check_stats(&format!("moe_gux_cm kinds={:?} layer={l}", [kg, kd]), &hh_cm, &hh_ref)?;
-            check_stats(&format!("moe_dnx_cm kinds={:?} layer={l}", [kg, kd]), &y_cm, &y_ref)?;
+            check_stats(&format!("moe_gux_cm kinds={:?} layer={l}", [kg, ku, kd]), &hh_cm, &hh_ref)?;
+            check_stats(&format!("moe_dnx_cm kinds={:?} layer={l}", [kg, ku, kd]), &y_cm, &y_ref)?;
         }
         Ok(())
     }
@@ -2183,17 +2192,18 @@ impl GpuModel {
         let y_bytes = (total_pairs * dm.h * 4) as u64;
         let (_, hh_rb, hh_ptr) = self.g.readback_buffer(hh_bytes)?;
         let (_, y_rb, y_ptr) = self.g.readback_buffer(y_bytes)?;
-        let mut seen: Vec<[u32; 2]> = Vec::new();
+        let mut seen: Vec<[u32; 3]> = Vec::new();
         let act = self.act_mode();
         let eb = self.ebias;
         let grid = self.grid;
         let cpu = Arc::clone(&self.cpu);
         for l in 0..self.exp_kind.len() {
-            let [kg, kd] = self.exp_kind[l];
-            if [kg, kd] == [0, 0] || seen.contains(&[kg, kd]) {
+            let [kg, ku, kd] = self.exp_kind[l];
+        let kgu = pack_gu(kg, ku);
+            if [kg, ku, kd] == [0, 0, 0] || seen.contains(&[kg, ku, kd]) {
                 continue;
             }
-            seen.push([kg, kd]);
+            seen.push([kg, ku, kd]);
             let [gs, us, ds] = self.exp_sizes[l];
             let slot_sz = (gs + us + ds).next_multiple_of(256);
             let mut blob = vec![0u8; 4 * slot_sz];
@@ -2234,7 +2244,7 @@ impl GpuModel {
                 g.fill_u32(bh.b, hh_bytes, 0);
                 g.fill_u32(yx.b, y_bytes, 0);
                 g.barrier();
-                let p = Push::new().addr(both.a).addr(m.a).addr(both.at(512)).addr(bh.a).u32(dm.h as u32).u32(dm.ff as u32).addr(grid).u32(kg).addr(eb).u32(act).u32((l * dm.ne) as u32);
+                let p = Push::new().addr(both.a).addr(m.a).addr(both.at(512)).addr(bh.a).u32(dm.h as u32).u32(dm.ff as u32).addr(grid).u32(kgu).addr(eb).u32(act).u32((l * dm.ne) as u32);
                 if is_new {
                     g.dispatch2("moen_gux", &p, groups(dm.ff, 16), pcs.len() as u32);
                 } else {
@@ -2872,7 +2882,8 @@ impl GpuModel {
         let mut fill = vec![0usize; n];
         let mut miss: Vec<(usize, Vec<(usize, f32)>)> = Vec::new();
         let [gs, us, _] = self.exp_sizes[l];
-        let [kg, kd] = self.exp_kind[l];
+        let [kg, ku, kd] = self.exp_kind[l];
+        let kgu = pack_gu(kg, ku);
         let mut streamed: HashMap<usize, u64> = HashMap::new();
         if let Some((saddr, _, sptr)) = self.stream {
             let slot_bytes = self.exp_sizes[l].iter().sum::<usize>().next_multiple_of(256);
@@ -2977,7 +2988,7 @@ impl GpuModel {
             self.put_host_u32(ho.meta + ho.tp, &tp);
             self.g.copy(hb, (ho.meta * 4) as u64, meta.b, 0, (ho.meta_len * 4) as u64);
             self.g.barrier();
-            let int8 = self.g.dot8 && std::env::var("LMX_DOT8").is_ok() && n > 8 && kg == 3 && kd == 3 && dm.h % 256 == 0 && dm.ff % 256 == 0 && self.act_mode() != 1;
+            let int8 = self.g.dot8 && std::env::var("LMX_DOT8").is_ok() && n > 8 && kg == 3 && ku == 3 && kd == 3 && dm.h % 256 == 0 && dm.ff % 256 == 0 && self.act_mode() != 1;
             if int8 {
                 let (mq, md, ms, hq, hd, hs) = (self.s("mq"), self.s("md"), self.s("ms"), self.s("hq"), self.s("hd"), self.s("hs"));
                 let total = n * dm.h / 32;
@@ -3000,7 +3011,7 @@ impl GpuModel {
             if !int8 {
                 let nx = self.use_moen_x(l);
                 if n <= 8 {
-                    let p = Push::new().addr(meta.a).addr(m.a).addr(meta.at(ho.pairs)).addr(bh.a).u32(dm.h as u32).u32(dm.ff as u32).addr(self.grid).u32(kg).addr(self.ebias).u32(self.act_mode()).u32((l * dm.ne) as u32);
+                    let p = Push::new().addr(meta.a).addr(m.a).addr(meta.at(ho.pairs)).addr(bh.a).u32(dm.h as u32).u32(dm.ff as u32).addr(self.grid).u32(kgu).addr(self.ebias).u32(self.act_mode()).u32((l * dm.ne) as u32);
                     if nx {
                         self.g.dispatch2("moen_gux", &p, groups(dm.ff, 16), items as u32);
                     } else {
@@ -3016,7 +3027,7 @@ impl GpuModel {
                 } else {
                     let use_cm = self.g.coop_f16 && !old_pre;
                     if n_small > 0 {
-                        let p = Push::new().addr(meta.a).addr(m.a).addr(meta.at(ho.pairs)).addr(bh.a).u32(dm.h as u32).u32(dm.ff as u32).addr(self.grid).u32(kg).addr(self.ebias).u32(self.act_mode()).u32((l * dm.ne) as u32);
+                        let p = Push::new().addr(meta.a).addr(m.a).addr(meta.at(ho.pairs)).addr(bh.a).u32(dm.h as u32).u32(dm.ff as u32).addr(self.grid).u32(kgu).addr(self.ebias).u32(self.act_mode()).u32((l * dm.ne) as u32);
                         if nx {
                             self.g.dispatch2("moen_gux", &p, groups(dm.ff, 16), n_small as u32);
                         } else {
@@ -3024,7 +3035,7 @@ impl GpuModel {
                         }
                     }
                     if n_large > 0 {
-                        let p = Push::new().addr(meta.at(n_small * 8)).addr(m.a).addr(meta.at(ho.pairs)).addr(bh.a).u32(dm.h as u32).u32(dm.ff as u32).addr(self.grid).u32(kg).addr(self.ebias).u32(self.act_mode()).u32((l * dm.ne) as u32);
+                        let p = Push::new().addr(meta.at(n_small * 8)).addr(m.a).addr(meta.at(ho.pairs)).addr(bh.a).u32(dm.h as u32).u32(dm.ff as u32).addr(self.grid).u32(kgu).addr(self.ebias).u32(self.act_mode()).u32((l * dm.ne) as u32);
                         self.g.dispatch2(if use_cm { "moe_gux_cm" } else { "moe_gu" }, &p, groups(dm.ff, 64), n_large as u32);
                     }
                     self.g.barrier();

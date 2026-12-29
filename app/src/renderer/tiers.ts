@@ -11,20 +11,25 @@ export interface Tier {
 
 const DEEP: [string, string] = ['deepseek-v4.1-flash', 'ud_iq1_s'];
 
-export function tiers(): Tier[] {
+export function isAbliterated(variant: string | null | undefined): boolean {
+  return /_ablit$/i.test(variant ?? '');
+}
+
+export function tiers(opts?: { includeAbliterated?: boolean }): Tier[] {
+  const ablit = !!opts?.includeAbliterated;
   const lfm = variantsOf('lfm2.5-8b-a1b').find((x) => x.status === 'done')?.variant ?? 'LiquidAI-Q4_K_M';
   return [
     { ram: 128, title: '128 GB RAM or more', picks: [['qwen4-35b-a3b', 'q8_0'], DEEP, ['lfm2.5-8b-a1b', lfm]], image: 'dit-q8' },
     { ram: 64, title: '64 GB RAM', picks: [['qwen4-35b-a3b', 'q8_0'], DEEP, ['lfm2.5-8b-a1b', lfm]], image: 'dit-q8' },
     { ram: 32, title: '32 GB RAM', picks: [['qwen4-35b-a3b', 'ud_q5_k_m'], DEEP, ['lfm2.5-8b-a1b', lfm]], image: 'dit-q8' },
-    { ram: 24, title: '24 GB RAM', picks: [['qwen4-35b-a3b', 'q4_k_m'], DEEP, ['lfm2.5-8b-a1b', lfm]], image: 'dit' },
-    { ram: 16, title: '16 GB RAM', picks: [['qwen4-35b-a3b', 'ud_iq2_xxs'], DEEP, ['lfm2.5-8b-a1b', lfm]], image: 'dit' },
+    { ram: 24, title: '24 GB RAM', picks: [['qwen4-35b-a3b', 'q4_k_m'], ['qwen4-35b-a3b', 'ud_iq3_xxs'], ...(ablit ? [['qwen4-35b-a3b', 'ud_iq3_xxs_ablit'] as [string, string]] : []), DEEP, ['lfm2.5-8b-a1b', lfm]], image: 'dit' },
+    { ram: 16, title: '16 GB RAM', picks: [['qwen4-35b-a3b', 'ud_iq2_xs'], ['qwen4-35b-a3b', 'ud_iq2_xxs'], ['qwen4-35b-a3b', 'ud_q2_k_xl'], ...(ablit ? [['qwen4-35b-a3b', 'ud_iq2_xs_ablit'] as [string, string], ['qwen4-35b-a3b', 'ud_q2_k_xl_ablit'] as [string, string]] : []), DEEP, ['lfm2.5-8b-a1b', lfm]], image: 'dit' },
     { ram: 8, title: '8 GB RAM', picks: [['lfm2.5-8b-a1b', lfm]], image: 'dit' },
   ];
 }
 
 export function needRam(id: string, vid: string | null): number {
-  const rams = tiers().filter((t) => t.picks.some(([i, v]) => i === id && v === vid)).map((t) => t.ram);
+  const rams = tiers({ includeAbliterated: true }).filter((t) => t.picks.some(([i, v]) => i === id && v === vid)).map((t) => t.ram);
   return rams.length ? Math.min(...rams) : 8;
 }
 
@@ -41,6 +46,8 @@ export function bitsOf(variant: string | null | undefined): number | null {
 }
 
 export function withBits(name: string, variant: string | null | undefined): string {
+  const q = /^(?:ud_)?(iq\d_(?:xxs|xs|s|m)|q\d_k_xl)(_ablit)?$/i.exec(variant ?? '');
+  if (q) return `${name} (${q[1].toUpperCase()}${q[2] ? ' · Uncensored' : ''})`;
   const b = bitsOf(variant);
   return b && b > 1 ? `${name} (${b} Bit)` : name;
 }

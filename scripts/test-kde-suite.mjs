@@ -596,3 +596,85 @@ test('ExternalBackend persists probed models and handles Google HTTP 429 RPM ret
     await server.close();
   }
 });
+
+test('Downloads includes UD3.5 Qwen4 variants sharing the engram shard and supports hardlink dedup', async () => {
+  const { Downloads, VARIANTS } = require(path.join(root, 'app/dist/main/downloads.js'));
+  const rev = 'b068eeccbecff93347583944ec4d42bca763b8ce';
+  const sharedEngramSha = '419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4';
+  const sharedEngramBytes = 11520258240;
+
+  for (const id of ['ud_iq2_xxs', 'ud_iq2_xs', 'ud_q2_k_xl', 'ud_iq3_xxs']) {
+    const v = VARIANTS.find((x) => x.model === 'qwen4-35b-a3b' && x.id === id);
+    assert.ok(v, `missing variant ${id}`);
+    assert.equal(v.revision, rev);
+    assert.equal(v.files.length, 2);
+    assert.equal(v.files[1].bytes, sharedEngramBytes);
+    assert.equal(v.files[1].sha256, sharedEngramSha);
+  }
+
+  const ablitRev = 'bcecd41730a26cb047d276ed1597d60eeeff0214';
+  for (const id of ['ud_iq2_xs_ablit', 'ud_q2_k_xl_ablit', 'ud_iq3_xxs_ablit']) {
+    const v = VARIANTS.find((x) => x.model === 'qwen4-35b-a3b' && x.id === id);
+    assert.ok(v, `missing abliterated variant ${id}`);
+    assert.equal(v.repo, 'SC117/Qwen4-35B-A3B-abliterated-UD-GGUF');
+    assert.equal(v.revision, ablitRev);
+    assert.equal(v.files.length, 2);
+    assert.equal(v.files[1].bytes, sharedEngramBytes);
+    assert.equal(v.files[1].sha256, sharedEngramSha);
+  }
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'lmx-dedup-'));
+  try {
+    const modelsRoot = path.join(tmp, 'models');
+    const sibDir = path.join(modelsRoot, 'test-moe', 'sib-a');
+    fs.mkdirSync(sibDir, { recursive: true });
+    const sharedPayload = Buffer.from('shared-engram-bytes-0123456789abcdef');
+    const { createHash } = require('node:crypto');
+    const sharedSha = createHash('sha256').update(sharedPayload).digest('hex');
+    const sibFile = path.join(sibDir, 'shared-a.gguf');
+    fs.writeFileSync(sibFile, sharedPayload);
+    fs.writeFileSync(path.join(sibDir, 'manifest.json'), JSON.stringify({
+      repo: 'org/repo',
+      revision: 'rev1',
+      files: [{ file: 'shared-a.gguf', bytes: sharedPayload.length, sha256: sharedSha }],
+    }));
+
+    const dl = new Downloads(
+      () => modelsRoot,
+      () => path.join(tmp, 'catalog.json'),
+      { home: () => path.join(tmp, 'home'), engine: () => '/bin/true', app: () => '' },
+    );
+    dl.register({
+      model: 'test-moe',
+      id: 'sib-b',
+      label: 'Sibling B',
+      note: 'test',
+      repo: 'org/repo',
+      revision: 'rev1',
+      dir: 'sib-b',
+      files: [
+        { path: 'b/weights-b.gguf', bytes: 100, sha256: '0'.repeat(64) },
+        { path: 'b/shared-b.gguf', bytes: sharedPayload.length, sha256: sharedSha },
+      ],
+    });
+
+    const vB = dl.find('test-moe', 'sib-b');
+    const targetDir = path.join(modelsRoot, 'test-moe', 'sib-b');
+    fs.mkdirSync(targetDir, { recursive: true });
+    const reused = await dl.reuseSiblingFiles(vB);
+    assert.equal(reused, sharedPayload.length);
+    const dstFile = path.join(targetDir, 'shared-b.gguf');
+    assert.equal(fs.statSync(dstFile).ino, fs.statSync(sibFile).ino);
+    const manifestB = JSON.parse(fs.readFileSync(path.join(targetDir, 'manifest.json'), 'utf8'));
+    assert.equal(manifestB.files.length, 1);
+    assert.equal(manifestB.files[0].file, 'shared-b.gguf');
+    assert.equal(manifestB.files[0].sha256, sharedSha);
+
+    await dl.remove('test-moe', 'sib-b');
+    assert.equal(fs.existsSync(dstFile), false);
+    assert.equal(fs.existsSync(sibFile), true);
+    assert.deepEqual(fs.readFileSync(sibFile), sharedPayload);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
