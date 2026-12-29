@@ -14,8 +14,10 @@ export interface DocResult {
 }
 
 const UI_MAX = 20_000;
+/** Cap on any single inflated stream (ZIP entry / PDF FlateDecode) so a zip bomb cannot OOM the main process. */
+export const MAX_INFLATE = 32 * 1024 * 1024;
 
-function readZip(buf: Buffer): Map<string, () => Buffer> {
+export function readZip(buf: Buffer): Map<string, () => Buffer> {
   const out = new Map<string, () => Buffer>();
   let eocd = -1;
   for (let i = buf.length - 22; i >= Math.max(0, buf.length - 65_557); i--) {
@@ -37,11 +39,15 @@ function readZip(buf: Buffer): Map<string, () => Buffer> {
     const local = buf.readUInt32LE(p + 42);
     const name = buf.subarray(p + 46, p + 46 + nameLen).toString('utf8');
     out.set(name, () => {
+      if (local + 30 > buf.length || buf.readUInt32LE(local) !== 0x04034b50) throw new Error('damaged Office file (bad zip entry)');
       const ln = buf.readUInt16LE(local + 26);
       const le = buf.readUInt16LE(local + 28);
       const start = local + 30 + ln + le;
+      if (start + csize > buf.length) throw new Error('damaged Office file (truncated zip entry)');
       const data = buf.subarray(start, start + csize);
-      return method === 8 ? zlib.inflateRawSync(data) : Buffer.from(data);
+      if (method === 8) return zlib.inflateRawSync(data, { maxOutputLength: MAX_INFLATE });
+      if (method !== 0) throw new Error(`unsupported zip compression method ${method}`);
+      return Buffer.from(data);
     });
     p += 46 + nameLen + extraLen + commentLen;
   }
@@ -228,7 +234,7 @@ function pdfString(s: string): string {
   return out;
 }
 
-function pdfText(buf: Buffer): string {
+export function pdfText(buf: Buffer): string {
   const bin = buf.toString('latin1');
   const chunks: string[] = [];
   const re = /<<([\s\S]{0,600}?)>>\s*stream\r?\n/g;
@@ -242,10 +248,10 @@ function pdfText(buf: Buffer): string {
     let data = buf.subarray(start, end);
     if (/FlateDecode/.test(dict)) {
       try {
-        data = zlib.inflateSync(data);
+        data = zlib.inflateSync(data, { maxOutputLength: MAX_INFLATE });
       } catch {
         try {
-          data = zlib.inflateSync(data.subarray(0, data.length - 2));
+          data = zlib.inflateSync(data.subarray(0, data.length - 2), { maxOutputLength: MAX_INFLATE });
         } catch {
           continue;
         }

@@ -64,7 +64,7 @@ protocol.registerSchemesAsPrivileged([
 let win: BrowserWindow | null = null;
 let engine: EngineProcess | null = null;
 let engineStatus: { running: boolean; error: string | null } = { running: false, error: null };
-const engineWait = new Map<string, { types: string[]; done: (m: Record<string, unknown>) => void }>();
+const engineWait = new Map<string, { types: string[]; done: (m: Record<string, unknown>) => void; fail: (e: Error) => void }>();
 function engineRequest(msg: Record<string, unknown>, types: string[], ms: number): Promise<Record<string, unknown>> {
   return new Promise((resolve, reject) => {
     const id = String(msg.id);
@@ -73,18 +73,20 @@ function engineRequest(msg: Record<string, unknown>, types: string[], ms: number
       engineWait.delete(id);
       reject(new Error('timed out'));
     }, ms);
-    engineWait.set(id, { types, done: (m) => { clearTimeout(timer); resolve(m); } });
+    engineWait.set(id, { types, done: (m) => { clearTimeout(timer); resolve(m); }, fail: (e) => { clearTimeout(timer); reject(e); } });
   });
 }
 let engineLoaded = false;
+let engineLoading = false;
 
 async function ensureEngineUnloaded(): Promise<void> {
-  if (!engine || !engineLoaded) return;
+  if (!engine || (!engineLoaded && !engineLoading)) return;
   try {
-    await engineRequest({ type: 'unload', id: `unl-${crypto.randomBytes(4).toString('hex')}` }, ['model_state'], 4_000);
+    const res = await engineRequest({ type: 'unload', id: `unl-${crypto.randomBytes(4).toString('hex')}` }, ['model_state'], 4_000);
+    engineLoaded = res.loaded === true && !res.external;
+    engineLoading = false;
   } catch {
   }
-  engineLoaded = false;
 }
 
 async function runExternalBrowserTool(m: { id: string; call: string; name: string; args?: Record<string, string>; workspace?: string }): Promise<DocResult> {
@@ -99,6 +101,10 @@ async function runExternalBrowserTool(m: { id: string; call: string; name: strin
 const externalBackend = new ExternalBackend(undefined, {
   emit: (m) => {
     pcOverlay.engineMessage(m);
+    if (m && m.type === 'tool_exec' && typeof m.id === 'string' && typeof m.call === 'string' && typeof m.name === 'string') {
+      const tm = m as { id: string; call: string; name: string; args?: Record<string, string>; workspace?: string; resolved?: string; focus?: string; room?: number };
+      void (tm.name === 'video' ? runVideoTool(tm) : runBrowserTool(tm));
+    }
     if (typeof m.id === 'string' && pcOverlay.owns(m.id)) {
       const hidden = pcOverlay.hides(m.id);
       pcOverlay.onEngine(m);
@@ -119,10 +125,23 @@ wakeWord.on('ready', emitWakeWordStatus);
 wakeWord.on('paused', emitWakeWordStatus);
 wakeWord.on('resumed', emitWakeWordStatus);
 wakeWord.on('error_msg', emitWakeWordStatus);
+// The helper pauses itself on detection. If PC Voice never takes over (vault locked, no model,
+// startVoice refused…), resume listening instead of staying paused forever.
+let pcVoiceActive = false;
+let wakeWatchdog: ReturnType<typeof setTimeout> | null = null;
+const clearWakeWatchdog = (): void => {
+  if (wakeWatchdog) clearTimeout(wakeWatchdog);
+  wakeWatchdog = null;
+};
 wakeWord.on('wake', (ev) => {
   emitWakeWordStatus();
-  if (pcOverlay.running()) return;
+  clearWakeWatchdog();
+  if (pcOverlay.running() || pcVoiceActive) return;
   toUI({ type: 'wakeword_triggered', ...ev });
+  wakeWatchdog = setTimeout(() => {
+    wakeWatchdog = null;
+    if (!pcVoiceActive && !pcOverlay.running()) wakeWord.resume();
+  }, 15_000);
 });
 
 const routeSend = (m: Record<string, unknown>): boolean => {
@@ -137,6 +156,8 @@ const pcOverlay = new PcOverlay(
   engineRequest,
   (m) => toUI(m),
   (active) => {
+    pcVoiceActive = active;
+    clearWakeWatchdog();
     if (active) wakeWord.pause();
     else wakeWord.resume();
   },
@@ -339,7 +360,8 @@ async function panic(): Promise<string[]> {
   const none = { files: [] as string[], empty: [] as string[] };
   const own = await Promise.race([downloads.ownFiles().catch(() => none), new Promise<typeof none>((r) => setTimeout(() => r(none), 5000))]);
   const job: WipeJob = { trees: [app.getPath('userData')], ...own };
-  if (!settings.modelsDir && app.isPackaged) job.trees.push(defaultModelsDir());
+  // Never erase a user-provided models folder (settings.modelsDir or LMX_MODELS): only our own downloads (ownFiles) go.
+  if (!settings.modelsDir && !process.env.LMX_MODELS && app.isPackaged) job.trees.push(defaultModelsDir());
   const targets = [...job.trees, ...job.files];
   if (process.env.LMX_PANIC_DRYRUN) {
     console.log(`[panic] dry run, would erase:\n${targets.join('\n')}`);
@@ -349,6 +371,10 @@ async function panic(): Promise<string[]> {
   wiping = true;
   downloads.pauseAll();
   vault.lock();
+  try {
+    wakeWord.stop();
+  } catch {
+  }
   engine?.stop();
   engine = null;
   agentBrowser.close();
@@ -533,7 +559,9 @@ function startEngine(): void {
     if (m && typeof m === 'object') {
       if (m.type === 'model_state') {
         engineLoaded = m.loaded === true && !m.external;
-        if (externalBackend.isEnabled() && !m.external) return;
+        engineLoading = false;
+      } else if (m.type === 'error' && !m.external) {
+        engineLoading = false;
       }
       externalBackend.onEngineEvent(m);
       pcOverlay.engineMessage(m);
@@ -557,12 +585,13 @@ function startEngine(): void {
       }
       return;
     }
+    if (m && typeof m === 'object' && m.type === 'model_state' && externalBackend.isEnabled() && !m.external) return;
+    if (m && m.type === 'tool_exec') void (m.name === 'video' ? runVideoTool(m) : runBrowserTool(m));
     if (m && typeof m.id === 'string' && pcOverlay.owns(m.id)) {
       const hidden = pcOverlay.hides(m.id);
       pcOverlay.onEngine(m);
       if (hidden) return;
     }
-    if (m && m.type === 'tool_exec') void (m.name === 'video' ? runVideoTool(m) : runBrowserTool(m));
     if (m && m.type === 'image_done' && typeof m.path === 'string') {
       void finishImage(m).then(() => toUI(m));
       return;
@@ -597,7 +626,20 @@ function startEngine(): void {
   });
   engine.on('status', (s: { running: boolean; error: string | null }) => {
     engineStatus = s;
-    if (!s.running && pcOverlay.running()) pcOverlay.close();
+    if (!s.running) {
+      engineLoaded = false;
+      engineLoading = false;
+      const why = s.error || 'The engine stopped.';
+      for (const [id, w] of [...engineWait]) {
+        engineWait.delete(id);
+        w.fail(new Error(why));
+      }
+      for (const [id, w] of [...ttsWait]) {
+        ttsWait.delete(id);
+        w.reject(why);
+      }
+      if (pcOverlay.running()) pcOverlay.close();
+    }
     toUI({ type: 'engine_status', ...s });
   });
   engine.start();
@@ -644,7 +686,50 @@ if (!gotLock) {
     agentBrowser.engine = settings.agentSearch ?? 'duckduckgo';
     protocol.handle('lmx', serveUI);
     videoMaker.init();
-    ipcMain.handle('lmx:mediaUrl', (e, p: unknown) => (fromOurUI(e.senderFrame?.url) && typeof p === 'string' ? videoMaker.mediaUrl(ORIGIN, p) : null));
+    const realOrAncestor = (p: string): string => {
+      let cur = path.resolve(p);
+      const tail: string[] = [];
+      while (true) {
+        try {
+          const r = fsSync.realpathSync(cur);
+          return tail.length ? path.join(r, ...tail.reverse()) : r;
+        } catch {
+          const parent = path.dirname(cur);
+          if (parent === cur) return path.resolve(p);
+          tail.push(path.basename(cur));
+          cur = parent;
+        }
+      }
+    };
+    const isUnderRoot = (p: string, root: string): boolean => {
+      const rp = realOrAncestor(p);
+      const rr = realOrAncestor(root);
+      const prefix = rr.endsWith(path.sep) ? rr : `${rr}${path.sep}`;
+      return rp === rr || rp.startsWith(prefix);
+    };
+    const isSecretAppFile = (p: string): boolean => {
+      const rp = realOrAncestor(p);
+      const ud = app.getPath('userData');
+      const secretNames = ['settings.json', 'vault.bin', 'lock.json', 'google-quotas.json', 'chats.json'];
+      if (secretNames.some((n) => rp === realOrAncestor(path.join(ud, n)))) return true;
+      if (isUnderRoot(rp, path.join(ud, 'attachments'))) return true;
+      const kdeCfg = path.join(process.env.XDG_CONFIG_HOME || path.join(app.getPath('home'), '.config'), 'localmaxxer-kde');
+      if (isUnderRoot(rp, kdeCfg)) return true;
+      return false;
+    };
+    ipcMain.handle('lmx:mediaUrl', (e, p: unknown) => {
+      if (!fromOurUI(e.senderFrame?.url) || typeof p !== 'string' || !/\.(mp4|m4v|webm|mov|jpe?g|png|webp)$/i.test(p)) return null;
+      const allowedRoots = [
+        ...saveRoots('Images'),
+        ...saveRoots('Videos'),
+        videoProjectsDir(),
+        path.join(app.getPath('userData'), 'video-thumbs'),
+        path.join(app.getPath('userData'), 'image-thumbs'),
+        settings.agentWorkspace ?? defaultWorkspace(),
+      ];
+      if (!allowedRoots.some((r) => isUnderRoot(p, r))) return null;
+      return videoMaker.mediaUrl(ORIGIN, p);
+    });
     ipcMain.handle('lmx:existing', (e, list: unknown) => (fromOurUI(e.senderFrame?.url) && Array.isArray(list) ? list.filter((p): p is string => typeof p === 'string' && fsSync.existsSync(p)) : []));
     ipcMain.handle('lmx:videosDir', (e) => (fromOurUI(e.senderFrame?.url) ? videosDir() : null));
 ipcMain.handle('lmx:videoPrefs', (e, p: unknown) => {
@@ -720,20 +805,27 @@ ipcMain.handle('lmx:videoPrefs', (e, p: unknown) => {
       if (typeof type !== 'string' || !ALLOWED.has(type)) return false;
       if (type === 'image') {
         const im = msg as Record<string, unknown>;
-        if (typeof im.out === 'string' && im.out) im.latent_out = latentOf(im.out);
+        if (typeof im.out === 'string' && im.out) {
+          if (!/\.(png|jpe?g|webp)$/i.test(im.out) || !saveRoots('Images').some((r) => isUnderRoot(String(im.out), r))) return false;
+          im.latent_out = latentOf(im.out);
+        }
         if (typeof im.edit_of === 'string' && im.edit_of) {
           const l = latentOf(im.edit_of);
           if (fsSync.existsSync(l)) im.init = l;
         }
         delete im.edit_of;
       }
-      if (type === 'load' && externalBackend.guardLocalLoad(msg as Record<string, unknown>)) return true;
-      if (externalBackend.isEnabled() && (type === 'generate' || type === 'cancel' || type === 'tool_decision' || type === 'tool_answer' || type === 'pc_prime')) {
+      if ((type === 'load' || type === 'image' || type === 'image_load') && externalBackend.guardLocalLoad(msg as Record<string, unknown>)) return true;
+      const msgId = (msg as { id?: unknown }).id;
+      const routeToExternal =
+        (externalBackend.isEnabled() && (type === 'generate' || type === 'cancel' || type === 'tool_decision' || type === 'tool_answer' || type === 'pc_prime')) ||
+        (externalBackend.hasActive(msgId) && (type === 'cancel' || type === 'tool_decision' || type === 'tool_answer'));
+      if (routeToExternal) {
         if (type === 'generate') {
           const g = msg as { id?: unknown; agent?: { pc?: unknown } };
           if (g.agent?.pc === true && typeof g.id === 'string') pcOverlay.start(g.id);
         }
-        if (type === 'tool_answer') pcOverlay.answered((msg as { id?: unknown }).id);
+        if (type === 'tool_answer') pcOverlay.answered(msgId);
         return externalBackend.handleMessage(msg as Record<string, unknown>);
       }
       if (type === 'generate') {
@@ -745,7 +837,10 @@ ipcMain.handle('lmx:videoPrefs', (e, p: unknown) => {
         }
       }
       if (type === 'tool_answer') pcOverlay.answered((msg as { id?: unknown }).id);
-      return engine?.send(msg) ?? false;
+      if (type === 'load' || type === 'image' || type === 'image_load') engineLoading = true;
+      const sent = engine?.send(msg) ?? false;
+      if (!sent && (type === 'load' || type === 'image' || type === 'image_load')) engineLoading = false;
+      return sent;
     });
 
     ipcMain.handle('lmx:status', (e) => (fromOurUI(e.senderFrame?.url) ? engineStatus : null));
@@ -931,7 +1026,7 @@ ipcMain.handle('lmx:videoPrefs', (e, p: unknown) => {
   });
   ipcMain.handle('lmx:readFiles', (e, paths: unknown) => {
       if (!fromOurUI(e.senderFrame?.url) || !Array.isArray(paths)) return [];
-      return paths.filter((p): p is string => typeof p === 'string' && path.isAbsolute(p)).slice(0, 20).map(readAttachment);
+      return paths.filter((p): p is string => typeof p === 'string' && path.isAbsolute(p) && !isSecretAppFile(p)).slice(0, 20).map(readAttachment);
     });
 
     ipcMain.handle('lmx:lockState', (e) => (fromOurUI(e.senderFrame?.url) ? vault.state() : null));

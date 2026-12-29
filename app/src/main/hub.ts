@@ -102,7 +102,8 @@ export interface GgufProbe {
   runs: boolean;
 }
 
-const RUNNABLE = new Set(['qwen4exp']);
+// Mirrors engine/src/model.rs SUPPORTED + crate::deepseek::ARCH.
+export const RUNNABLE = new Set(['qwen4exp', 'qwen35moe', 'qwen3moe', 'lfm2moe', 'gpt-oss', 'deepseek2', 'gemma4', 'deepseek41']);
 
 class Reader {
   o = 0;
@@ -161,21 +162,19 @@ class Reader {
   }
 }
 
-function parseHeader(b: Buffer): GgufProbe | 'more' {
+/**
+ * Parse the GGUF KV header. `tokenizer.*` values (huge vocab arrays) are skipped, never stored;
+ * we only stop early at them once the architecture keys we need were already read, because some
+ * files write `${arch}.expert_count` / `block_count` after the tokenizer. With `final` (no more
+ * bytes can be fetched) a truncated header still yields what was read if the arch is known.
+ */
+export function parseHeader(b: Buffer, final = false): GgufProbe | 'more' {
   if (b.length < 24) return 'more';
   if (b.toString('latin1', 0, 4) !== 'GGUF') throw new Error('not a GGUF file');
   const r = new Reader(b);
   r.o = 8;
-  try {
-    r.u64();
-    const kvs = r.u64();
-    const kv = new Map<string, unknown>();
-    for (let i = 0; i < kvs; i++) {
-      const k = r.str();
-      const t = r.u32();
-      if (k.startsWith('tokenizer.') && kv.has('general.architecture')) break;
-      kv.set(k, r.value(t));
-    }
+  const kv = new Map<string, unknown>();
+  const probe = (): GgufProbe => {
     const arch = String(kv.get('general.architecture') ?? '');
     const experts = Number(kv.get(`${arch}.expert_count`) ?? 0);
     return {
@@ -188,19 +187,36 @@ function parseHeader(b: Buffer): GgufProbe | 'more' {
       moe: experts > 1,
       runs: RUNNABLE.has(arch),
     };
+  };
+  try {
+    r.u64();
+    const kvs = r.u64();
+    for (let i = 0; i < kvs; i++) {
+      const k = r.str();
+      const t = r.u32();
+      if (k.startsWith('tokenizer.')) {
+        const arch = kv.get('general.architecture');
+        if (arch && kv.has(`${arch}.block_count`) && kv.has(`${arch}.expert_count`)) break;
+        r.value(t);
+        continue;
+      }
+      kv.set(k, r.value(t));
+    }
+    return probe();
   } catch (e) {
-    if (e instanceof RangeError) return 'more';
+    if (e instanceof RangeError) return final && kv.has('general.architecture') ? probe() : 'more';
     throw e;
   }
 }
 
 export async function probeGguf(repo: string, revision: string, path: string): Promise<GgufProbe> {
   const url = `${HUB}/${repo}/resolve/${revision}/${path.split('/').map(encodeURIComponent).join('/')}`;
-  for (const n of [1 << 20, 4 << 20, 16 << 20]) {
+  const sizes = [1 << 20, 4 << 20, 16 << 20];
+  for (const n of sizes) {
     const r = await net.fetch(url, { headers: { 'User-Agent': 'LocalMaxxer', Range: `bytes=0-${n - 1}` }, credentials: 'omit' });
     if (!r.ok && r.status !== 206) throw new Error(`Could not read the model header (${r.status})`);
     const b = Buffer.from(await r.arrayBuffer());
-    const p = parseHeader(b);
+    const p = parseHeader(b, n === sizes[sizes.length - 1] || b.length < n);
     if (p !== 'more') return p;
     if (b.length < n) break;
   }

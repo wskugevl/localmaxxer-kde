@@ -160,10 +160,43 @@ function hostName(url: string): string {
   }
 }
 
-function blockedHost(url: string): boolean {
+function isBlockedIpv4(ip: string): boolean {
+  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(ip);
+  if (!m) return false;
+  const [a, b, c, d] = [Number(m[1]), Number(m[2]), Number(m[3]), Number(m[4])];
+  if (a > 255 || b > 255 || c > 255 || d > 255) return true;
+  if (a === 0 || a === 10 || a === 127) return true;
+  if (a === 169 && b === 254) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true;
+  return false;
+}
+
+export function blockedHost(url: string): boolean {
   try {
-    const h = new URL(url).hostname;
-    return /^(localhost|127\.|10\.|192\.168\.|169\.254\.|0\.|\[?::1\]?$)/.test(h) || /^172\.(1[6-9]|2\d|3[01])\./.test(h);
+    const parsed = new URL(url);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return true;
+    let h = parsed.hostname.toLowerCase();
+    if (h.startsWith('[') && h.endsWith(']')) h = h.slice(1, -1);
+    while (h.endsWith('.')) h = h.slice(0, -1);
+    if (!h || h === 'localhost' || h.endsWith('.localhost') || h.endsWith('.local')) return true;
+    if (isBlockedIpv4(h)) return true;
+    if (h === '::' || h === '::1' || h === '0:0:0:0:0:0:0:0' || h === '0:0:0:0:0:0:0:1') return true;
+    if (h.startsWith('::ffff:')) {
+      const tail = h.slice(7);
+      if (isBlockedIpv4(tail)) return true;
+      const hex = /^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(tail);
+      if (hex) {
+        const hi = parseInt(hex[1], 16);
+        const lo = parseInt(hex[2], 16);
+        const v4 = `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+        if (isBlockedIpv4(v4)) return true;
+      }
+      return true;
+    }
+    if (/^fe[89ab][0-9a-f]:/.test(h) || /^f[cd][0-9a-f]{2}:/.test(h)) return true;
+    return false;
   } catch {
     return true;
   }
@@ -194,6 +227,18 @@ export class AgentBrowser {
     s.setUserAgent(chromeUA(), 'en-US,en;q=0.9');
     s.setPermissionRequestHandler((_wc, _perm, cb) => cb(false));
     s.setPermissionCheckHandler(() => false);
+    s.webRequest.onBeforeRequest((details, cb) => {
+      const u = details.url;
+      if (/^file:/i.test(u) || /^ftp:/i.test(u)) {
+        cb({ cancel: true });
+        return;
+      }
+      if (/^(https?|wss?):/i.test(u) && blockedHost(u.replace(/^ws/i, 'http'))) {
+        cb({ cancel: true });
+        return;
+      }
+      cb({});
+    });
     s.on('will-download', (e, item) => {
       const want = this.lastDownload;
       if (!this.downloadDir) {
@@ -270,7 +315,7 @@ export class AgentBrowser {
     wc.setAudioMuted(true);
     wc.setWebRTCIPHandlingPolicy('disable_non_proxied_udp');
     wc.setWindowOpenHandler(({ url }) => {
-      if (/^https?:/.test(url)) {
+      if (/^https?:/.test(url) && !blockedHost(url)) {
         const t = this.newTab();
         void t.view.webContents.loadURL(url);
         this.switchTo(this.tabs.length - 1);
@@ -579,16 +624,29 @@ export class AgentBrowser {
         return { ok: true, text: `Saved to ${saved} (${(size / 1024).toFixed(0)} KB).`, title: `Downloaded ${path.basename(saved)}`, path: saved };
       }
       if (action === 'upload') {
+        if (!ctx.workspace) return { ok: false, text: 'No working folder configured.', title: 'Upload blocked' };
         const p = String(args.path ?? '').trim();
-        const full = path.isAbsolute(p) ? p : path.join(ctx.workspace ?? '', p);
+        const full = path.isAbsolute(p) ? p : path.join(ctx.workspace, p);
         if (!p || !fs.existsSync(full)) return { ok: false, text: `File not found: ${full}`, title: 'Upload failed' };
+        let wsReal: string;
+        let fullReal: string;
+        try {
+          wsReal = fs.realpathSync(path.resolve(ctx.workspace));
+          fullReal = fs.realpathSync(full);
+        } catch {
+          return { ok: false, text: `File not found: ${full}`, title: 'Upload failed' };
+        }
+        const wsPrefix = wsReal.endsWith(path.sep) ? wsReal : `${wsReal}${path.sep}`;
+        if (fullReal !== wsReal && !fullReal.startsWith(wsPrefix)) {
+          return { ok: false, text: 'Upload blocked: file is outside the working folder.', title: 'Upload blocked' };
+        }
         const t = this.cur();
         const doc = await this.cdp(t, 'DOM.getDocument', { depth: 0 });
         const q = await this.cdp(t, 'DOM.querySelector', { nodeId: doc.root.nodeId, selector: `[data-lmx-ref="${ref}"]` });
         if (!q?.nodeId) return this.notFound(args.ref);
-        await this.cdp(t, 'DOM.setFileInputFiles', { files: [full], nodeId: q.nodeId });
+        await this.cdp(t, 'DOM.setFileInputFiles', { files: [fullReal], nodeId: q.nodeId });
         await this.settle(400);
-        return { ok: true, text: `Attached ${path.basename(full)}. Click the page's submit or upload button next if there is one.`, title: `Attached ${path.basename(full)}` };
+        return { ok: true, text: `Attached ${path.basename(fullReal)}. Click the page's submit or upload button next if there is one.`, title: `Attached ${path.basename(fullReal)}` };
       }
       if (action === 'tabs') {
         const s = this.state();

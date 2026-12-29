@@ -99,6 +99,7 @@ export class PcOverlay {
   private state: OrbState = { phase: 'start' };
 
   private voiceShown: '' | 'load' | 'ready' = '';
+  private lastCaption: { text: string; kind: 'ai' | 'ask' | 'note' | 'status'; up: boolean } | null = null;
   private model: { id: string | null; context: number | null; variant: string | null; external: boolean } = { id: null, context: null, variant: null, external: false };
   private loading: { t0: number; floor: number; timer: NodeJS.Timeout } | null = null;
   private lastLoadMs = 100_000;
@@ -133,6 +134,7 @@ export class PcOverlay {
       if (this.fromUs(e.sender) && typeof dx === 'number' && typeof dy === 'number' && Number.isFinite(dx) && Number.isFinite(dy)) this.drag(dx, dy);
     });
     ipcMain.on('pcx:hit', (e, on: unknown) => {
+      if (useNativeAppRegionDrag()) return;
       if (this.fromUs(e.sender) && this.orb && !this.orb.isDestroyed() && e.sender.id === this.orb.webContents.id) {
         if (this.narrowTimer) clearTimeout(this.narrowTimer);
         this.narrowTimer = null;
@@ -151,7 +153,7 @@ export class PcOverlay {
         }
       }
     });
-    ipcMain.handle('pcx:state', (e) => (this.fromUs(e.sender) ? this.state : null));
+    ipcMain.handle('pcx:state', (e) => (this.fromUs(e.sender) ? this.statePayload() : null));
   }
 
   setHost(w: BrowserWindow | null): void {
@@ -241,12 +243,15 @@ export class PcOverlay {
 
   private getReady(): void {
     this.say('Getting ready…', 'status');
-    const id = this.prime();
+    const id = this.prime((pid) => {
+      if (this.readying) clearTimeout(this.readying.timer);
+      this.readying = { id: pid, timer: setTimeout(() => this.ready(), PRIME_WAIT) };
+    });
     if (!id) {
+      if (this.readying) clearTimeout(this.readying.timer);
+      this.readying = null;
       this.ready();
-      return;
     }
-    this.readying = { id, timer: setTimeout(() => this.ready(), PRIME_WAIT) };
   }
 
   private ready(): void {
@@ -259,9 +264,10 @@ export class PcOverlay {
     this.say('Ready. Tell me what to do.', 'note');
   }
 
-  private prime(): string | null {
+  private prime(beforeSend?: (id: string) => void): string | null {
     if (!this.voice || this.id || this.loading) return null;
     const id = `pcv-p${++this.primes}`;
+    beforeSend?.(id);
     const ok = this.send({ type: 'pc_prime', id, session: this.session, effort: 'off', messages: [{ role: 'system', content: VOICE_NOTE + this.memory() }] });
     return ok === false ? null : id;
   }
@@ -376,7 +382,8 @@ export class PcOverlay {
     }
     this.orbFor = kind;
     this.wide = false;
-    const o = this.overlayWindow({ w: this.orbWidth(), h: ORB_H, focusable: true, clickThrough: false, url: `pc-overlay.html?orb=${kind}`, preload: true, title: kind === 'voice' ? 'PC Maxxer (Voice)' : 'PC Maxxer (Text)' });
+    const o = this.overlayWindow({ w: this.orbWidth(), h: ORB_H, focusable: false, clickThrough: false, url: `pc-overlay.html?orb=${kind}`, preload: true, title: kind === 'voice' ? 'PC Maxxer (Voice)' : 'PC Maxxer (Text)' });
+    o.webContents.on('did-finish-load', () => this.push());
     o.on('closed', () => {
       if (this.orb === o) this.orb = null;
     });
@@ -387,6 +394,11 @@ export class PcOverlay {
   private openCaption(): void {
     if (this.caption && !this.caption.isDestroyed()) return;
     const c = this.overlayWindow({ w: CAP_W, h: CAP_H, focusable: false, clickThrough: true, url: 'pc-overlay.html?caption=1', preload: true });
+    c.webContents.on('did-finish-load', () => {
+      if (this.lastCaption && this.caption && !this.caption.isDestroyed()) {
+        this.caption.webContents.send('pcx:caption', this.lastCaption);
+      }
+    });
     c.on('closed', () => {
       if (this.caption === c) this.caption = null;
     });
@@ -395,6 +407,7 @@ export class PcOverlay {
   }
 
   private orbWidth(): number {
+    if (useNativeAppRegionDrag()) return 320;
     if (this.wide) return WIDE_W;
     return this.orbFor === 'voice' ? VOICE_W : TEXT_W;
   }
@@ -443,19 +456,24 @@ export class PcOverlay {
     this.push();
   }
 
-  private push(): void {
-    this.place();
-    const payload: OrbState = {
+  private statePayload(): OrbState {
+    return {
       ...this.state,
       nativeDrag: useNativeAppRegionDrag(),
       waylandGlowOff: !shouldShowFullscreenGlow(),
     };
-    if (this.orb && !this.orb.isDestroyed()) this.orb.webContents.send('pcx:state', payload);
+  }
+
+  private push(): void {
+    this.place();
+    if (this.orb && !this.orb.isDestroyed()) this.orb.webContents.send('pcx:state', this.statePayload());
   }
 
   private say(text: string, kind: 'ai' | 'ask' | 'note' | 'status' = 'ai'): void {
     const t = kind === 'ai' ? short(text, 10) : kind === 'ask' ? short(text, 14) : plain(text).slice(0, 120);
-    if (t && this.caption && !this.caption.isDestroyed()) this.caption.webContents.send('pcx:caption', { text: t, kind, up: this.captionUp() });
+    if (!t) return;
+    this.lastCaption = { text: t, kind, up: this.captionUp() };
+    if (this.caption && !this.caption.isDestroyed()) this.caption.webContents.send('pcx:caption', this.lastCaption);
   }
 
   private memory(): string {
@@ -647,6 +665,7 @@ export class PcOverlay {
     if (this.readying) clearTimeout(this.readying.timer);
     this.readying = null;
     this.part = null;
+    this.lastCaption = null;
     this.closer = null;
     this.id = null;
     this.voiceRun = false;

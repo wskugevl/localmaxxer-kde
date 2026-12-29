@@ -1,3 +1,6 @@
+import * as fs from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
 import {
   GOOGLE_FREE_TIER_MODELS,
   GoogleQuotaUsage,
@@ -63,6 +66,28 @@ function hostnameOf(baseUrl: string): string {
     return new URL(baseUrl).hostname.toLowerCase();
   } catch {
     return '';
+  }
+}
+
+function originOf(baseUrl: string): string {
+  try {
+    return new URL(baseUrl).origin.toLowerCase();
+  } catch {
+    return '';
+  }
+}
+
+function pruneOldScreenshots(messages: OaiMessage[], keepLast = 2): void {
+  const refs: { parts: OaiContentPart[]; idx: number }[] = [];
+  for (const m of messages) {
+    if (!Array.isArray(m.content)) continue;
+    for (let i = 0; i < m.content.length; i++) {
+      if (m.content[i].type === 'image_url') refs.push({ parts: m.content, idx: i });
+    }
+  }
+  const drop = refs.length - keepLast;
+  for (let i = 0; i < drop; i++) {
+    refs[i].parts[refs[i].idx] = { type: 'text', text: '[Earlier screenshot omitted]' };
   }
 }
 
@@ -273,10 +298,76 @@ const GENERAL_TOOLS = [
   },
 ];
 
+const ALLOWED_PC_TOOLS = new Set(['computer', 'ask']);
+const ALLOWED_GENERAL_TOOLS = new Set(['read', 'write', 'edit', 'find', 'shell', 'browser', 'ask']);
+
+function expandHome(raw: string): string {
+  const t = raw.trim().replace(/^"+|"+$/g, '');
+  if (t === '~') return os.homedir();
+  if (t.startsWith('~/') || t.startsWith('~\\')) return path.join(os.homedir(), t.slice(2));
+  return t;
+}
+
+function canonicalOrAncestor(p: string): string {
+  let cur = path.resolve(p);
+  const tail: string[] = [];
+  while (true) {
+    try {
+      const real = fs.realpathSync(cur);
+      return tail.length ? path.join(real, ...tail.reverse()) : real;
+    } catch {
+      const parent = path.dirname(cur);
+      if (parent === cur) return path.resolve(p);
+      tail.push(path.basename(cur));
+      cur = parent;
+    }
+  }
+}
+
+function isInsideWorkspace(workspace: string, rawPath: string | undefined): boolean {
+  const ws = canonicalOrAncestor(workspace || process.cwd());
+  const expanded = expandHome(rawPath ?? '');
+  const target = !expanded ? ws : path.isAbsolute(expanded) ? expanded : path.join(workspace || process.cwd(), expanded);
+  const realTarget = canonicalOrAncestor(target);
+  const normWs = ws.endsWith(path.sep) ? ws : `${ws}${path.sep}`;
+  return realTarget === ws || realTarget.startsWith(normWs);
+}
+
+function isAffirmativeAnswer(text: string): boolean {
+  const t = text.trim().toLowerCase();
+  if (!t) return false;
+  const neg = new Set(['no', 'non', 'nope', 'nah', 'stop', 'cancel', 'annule', 'annuler', 'deny', 'refuse', 'dont', "don't", 'never', 'jamais', 'pas', 'n']);
+  const tokens = t.split(/[^a-z0-9'à-ÿ]+/i).filter(Boolean);
+  return tokens.length > 0 && !tokens.some((w) => neg.has(w));
+}
+
+function scaleShotCoords(args: Record<string, string>, sx: number, sy: number): Record<string, string> {
+  if ((sx === 1 && sy === 1) || (args.id && args.id.trim().length > 0)) return args;
+  const out = { ...args };
+  for (const [k, f] of [['x', sx], ['to_x', sx], ['y', sy], ['to_y', sy]] as const) {
+    if (out[k] !== undefined && out[k] !== '') {
+      const n = Number(out[k]);
+      if (Number.isFinite(n)) out[k] = String(Math.round(n * f));
+    }
+  }
+  return out;
+}
+
+function updateShotScale(shot: Record<string, unknown>, cur: { sx: number; sy: number }): { sx: number; sy: number } {
+  const w = Number(shot.width);
+  const h = Number(shot.height);
+  const sw = Number(shot.screen_width);
+  const sh = Number(shot.screen_height);
+  if (Number.isFinite(w) && w > 0 && Number.isFinite(sw) && sw > 0 && Number.isFinite(h) && h > 0 && Number.isFinite(sh) && sh > 0) {
+    return { sx: sw / w, sy: sh / h };
+  }
+  return cur;
+}
+
 function toolKind(name: string): string {
   if (name === 'computer') return 'pc';
   if (name === 'browser') return 'web';
-  if (name === 'shell') return 'shell';
+  if (name === 'shell') return 'exec';
   if (name === 'read' || name === 'find') return 'read';
   if (name === 'write' || name === 'edit') return 'edit';
   if (name === 'ask') return 'ask';
@@ -297,9 +388,15 @@ function toolLabel(name: string): string {
   }
 }
 
-function needsApproval(name: string, bypass: boolean, always: Set<string>): boolean {
+function needsApproval(name: string, args: Record<string, string>, workspace: string, bypass: boolean, always: Set<string>): boolean {
+  const action = (args.action ?? '').trim().toLowerCase();
+  if (name === 'browser' && action === 'upload') return true;
   if (bypass || always.has(name)) return false;
-  return name === 'write' || name === 'edit' || name === 'shell';
+  if (name === 'write' || name === 'edit') return true;
+  if (name === 'shell') return Boolean((args.command ?? '').trim());
+  if (name === 'read' || name === 'find') return !isInsideWorkspace(workspace, args.path);
+  if (name === 'browser') return ['click', 'type', 'key', 'select', 'rightclick', 'download'].includes(action);
+  return false;
 }
 
 function normBaseUrl(url: string): string {
@@ -408,14 +505,30 @@ export class ExternalBackend {
 
   private resolveApiKey(baseUrl: string, explicitKey?: string): string {
     if (explicitKey?.trim()) return explicitKey.trim();
-    if (this.cfg.apiKey?.trim()) return this.cfg.apiKey.trim();
-    const envName = resolveEnvKeyName(this.currentProvider(), baseUrl);
-    if (envName) return (process.env[envName] ?? '').trim();
+    const targetOrigin = originOf(baseUrl);
+    const savedOrigin = originOf(this.cfg.baseUrl);
+    const sameOrigin = targetOrigin !== '' && targetOrigin === savedOrigin;
+    if (sameOrigin && this.cfg.apiKey?.trim()) {
+      return this.cfg.apiKey.trim();
+    }
+    if (hostnameOf(baseUrl) === 'generativelanguage.googleapis.com' || (sameOrigin && this.currentProvider() === 'google')) {
+      return (process.env.GEMINI_API_KEY ?? '').trim();
+    }
     return '';
   }
 
   isEnabled(): boolean {
     return this.cfg.enabled;
+  }
+
+  hasActive(id: unknown): boolean {
+    return typeof id === 'string' && this.active.has(id);
+  }
+
+  cancelAll(): void {
+    for (const id of Array.from(this.active.keys())) {
+      this.cancel(id);
+    }
   }
 
   getConfig(): ExternalBackendCfg {
@@ -474,12 +587,22 @@ export class ExternalBackend {
         : undefined;
     const nextProvider: ExternalProvider =
       explicitProvider ?? (nextBaseUrl !== this.cfg.baseUrl ? inferProvider(nextBaseUrl) : this.currentProvider());
+    const originChanged = originOf(nextBaseUrl) !== originOf(this.cfg.baseUrl);
     const providerChanged = nextProvider !== this.currentProvider() || nextBaseUrl !== this.cfg.baseUrl;
+    const nextEnable = typeof patch.enabled === 'boolean' ? patch.enabled : this.cfg.enabled;
+    if (wasEnabled && !nextEnable) {
+      this.cancelAll();
+    }
+    if (nextEnable && !wasEnabled) {
+      // Strictly enforce 8 GB VRAM exclusivity BEFORE exposing enabled=true.
+      await this.deps.ensureEngineUnloaded();
+    }
     this.cfg = {
       ...this.cfg,
       provider: nextProvider,
       baseUrl: nextBaseUrl,
       ...(providerChanged ? { availableModels: undefined } : {}),
+      ...(originChanged && patch.apiKey === undefined ? { apiKey: '' } : {}),
       ...(typeof patch.enabled === 'boolean' ? { enabled: patch.enabled } : {}),
       ...(typeof patch.model === 'string' && patch.model.trim() ? { model: patch.model.trim().slice(0, 120) } : {}),
       ...(typeof patch.apiKey === 'string' ? { apiKey: patch.apiKey.trim() } : {}),
@@ -488,10 +611,6 @@ export class ExternalBackend {
       ...(typeof patch.enforceGoogleLimits === 'boolean' ? { enforceGoogleLimits: patch.enforceGoogleLimits } : {}),
       ...(typeof patch.context === 'number' && Number.isFinite(patch.context) ? { context: Math.max(4096, Math.min(1_048_576, Math.round(patch.context))) } : {}),
     };
-    if (this.cfg.enabled && !wasEnabled) {
-      // Strictly enforce 8 GB VRAM exclusivity immediately when enabling an external backend.
-      await this.deps.ensureEngineUnloaded();
-    }
     this.deps.emit(this.syntheticModelState('external'));
     if (this.isGoogleActive()) {
       this.deps.emit({ type: 'external_quota', quotas: this.getQuotaSnapshot() });
@@ -618,12 +737,39 @@ export class ExternalBackend {
   private toOaiMessages(raw: unknown): OaiMessage[] {
     if (!Array.isArray(raw)) return [];
     const out: OaiMessage[] = [];
+    const pendingCallIds: string[] = [];
+    let histSeq = 0;
     for (const item of raw) {
       if (!item || typeof item !== 'object') continue;
-      const m = item as { role?: string; content?: string; images?: string[] };
+      const m = item as {
+        role?: string;
+        content?: string;
+        images?: string[];
+        tool_calls?: { id?: string; name?: string; args?: Record<string, unknown> | string }[];
+      };
       const role = m.role === 'system' || m.role === 'assistant' || m.role === 'tool' ? m.role : 'user';
       const text = String(m.content ?? '');
-      if (role === 'user' && this.cfg.vision && Array.isArray(m.images) && m.images.length > 0) {
+      if (role === 'tool') {
+        const tid = pendingCallIds.shift();
+        if (!tid) continue;
+        out.push({ role: 'tool', tool_call_id: tid, content: text });
+      } else if (role === 'assistant' && Array.isArray(m.tool_calls) && m.tool_calls.length > 0) {
+        pendingCallIds.length = 0;
+        const toolCalls = m.tool_calls
+          .filter((tc) => tc && typeof tc.name === 'string' && tc.name.trim().length > 0)
+          .map((tc) => {
+            const callId = typeof tc.id === 'string' && tc.id.trim() ? tc.id.trim() : `call_hist_${++histSeq}`;
+            pendingCallIds.push(callId);
+            const argsStr = typeof tc.args === 'string' ? tc.args : JSON.stringify(tc.args ?? {});
+            return { id: callId, type: 'function' as const, function: { name: tc.name!.trim(), arguments: argsStr } };
+          });
+        if (toolCalls.length > 0) {
+          out.push({ role: 'assistant', content: text || null, tool_calls: toolCalls });
+        } else {
+          out.push({ role: 'assistant', content: text });
+        }
+      } else if (role === 'user' && this.cfg.vision && Array.isArray(m.images) && m.images.length > 0) {
+        pendingCallIds.length = 0;
         const parts: OaiContentPart[] = [{ type: 'text', text }];
         for (const img of m.images) {
           if (typeof img === 'string' && img.startsWith('data:image/')) {
@@ -632,6 +778,7 @@ export class ExternalBackend {
         }
         out.push({ role: 'user', content: parts });
       } else {
+        if (role !== 'system') pendingCallIds.length = 0;
         out.push({ role, content: text });
       }
     }
@@ -644,12 +791,16 @@ export class ExternalBackend {
     tools: unknown[] | undefined,
     signal: AbortSignal,
     t0: number,
-  ): Promise<{ text: string; reasoning: string; toolCalls: RawToolCall[]; ttftMs: number | null; promptTokens: number; completionTokens: number }> {
+    onGenStart?: () => void,
+  ): Promise<{ text: string; reasoning: string; toolCalls: RawToolCall[]; ttftMs: number | null; promptTokens: number; completionTokens: number; cachedTokens: number }> {
+    const modelId = this.cfg.model;
+    const baseUrl = this.cfg.baseUrl;
+    const provider = this.currentProvider();
     const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-    const key = this.resolveApiKey(this.cfg.baseUrl);
+    const key = this.resolveApiKey(baseUrl);
     if (key) headers.Authorization = `Bearer ${key}`;
     const body: Record<string, unknown> = {
-      model: this.cfg.model,
+      model: modelId,
       messages,
       stream: true,
       stream_options: { include_usage: true },
@@ -667,13 +818,13 @@ export class ExternalBackend {
     for (let attempt = 0; attempt < 3; attempt++) {
       if (enforceGoogle) {
         while (true) {
-          const check = this.rateLimiter.checkBeforeRequest(this.cfg.model, estTokens);
+          const check = this.rateLimiter.checkBeforeRequest(modelId, estTokens);
           if (check.action === 'allow') break;
           if (check.action === 'block') throw new Error(check.message);
           this.deps.emit({
             type: 'quota_wait',
             id,
-            model: this.cfg.model,
+            model: modelId,
             reason: check.reason,
             wait_ms: check.waitMs,
             usage: check.usage,
@@ -681,11 +832,11 @@ export class ExternalBackend {
           const ok = await abortableSleep(check.waitMs, signal);
           if (!ok) throw new DOMException('Aborted', 'AbortError');
         }
-        rec = this.rateLimiter.recordStart(this.cfg.model, estTokens);
+        rec = this.rateLimiter.recordStart(modelId, estTokens, attempt === 0);
         this.deps.emit({ type: 'external_quota', quotas: this.getQuotaSnapshot() });
       }
 
-      const candidate = await fetch(`${this.cfg.baseUrl}/chat/completions`, {
+      const candidate = await fetch(`${baseUrl}/chat/completions`, {
         method: 'POST',
         headers,
         body: JSON.stringify(body),
@@ -695,9 +846,9 @@ export class ExternalBackend {
       if (candidate.status === 429 && enforceGoogle) {
         const detail = await candidate.text().catch(() => '');
         if (/per\s*day|rpd|requestsPerDay|daily/i.test(detail)) {
-          this.rateLimiter.markDailyExhausted(this.cfg.model);
+          this.rateLimiter.markDailyExhausted(modelId);
           this.deps.emit({ type: 'external_quota', quotas: this.getQuotaSnapshot() });
-          const blocked = this.rateLimiter.checkBeforeRequest(this.cfg.model, estTokens);
+          const blocked = this.rateLimiter.checkBeforeRequest(modelId, estTokens);
           if (blocked.action === 'block') throw new Error(blocked.message);
           throw new Error(`Google Gemini daily quota exhausted (HTTP 429)${detail ? `: ${detail.slice(0, 200)}` : ''}`);
         }
@@ -709,23 +860,23 @@ export class ExternalBackend {
           this.deps.emit({
             type: 'quota_wait',
             id,
-            model: this.cfg.model,
+            model: modelId,
             reason: 'rpm',
             wait_ms: waitMs,
-            usage: this.rateLimiter.usage(this.cfg.model),
+            usage: this.rateLimiter.usage(modelId),
           });
           const ok = await abortableSleep(waitMs, signal);
           if (!ok) throw new DOMException('Aborted', 'AbortError');
           continue;
         }
-        this.rateLimiter.markMinuteSaturated(this.cfg.model);
+        this.rateLimiter.markMinuteSaturated(modelId);
         this.deps.emit({ type: 'external_quota', quotas: this.getQuotaSnapshot() });
         throw new Error(`Google Gemini HTTP 429${detail ? `: ${detail.slice(0, 200)}` : ''}`);
       }
 
       if (!candidate.ok || !candidate.body) {
         const detail = await candidate.text().catch(() => '');
-        const label = providerLabel(this.currentProvider(), this.cfg.baseUrl);
+        const label = providerLabel(provider, baseUrl);
         throw new Error(`${label} HTTP ${candidate.status}${detail ? `: ${detail.slice(0, 200)}` : ''}`);
       }
       res = candidate;
@@ -742,14 +893,92 @@ export class ExternalBackend {
     let ttftMs: number | null = null;
     let promptTokens = 0;
     let completionTokens = 0;
+    let cachedTokens = 0;
+    let thinkingOpen = false;
     const toolMap = new Map<number, RawToolCall>();
+    const toolIdToIdx = new Map<string, number>();
+    let nextAutoIdx = 0;
+
+    onGenStart?.();
+
+    const closeThinking = () => {
+      if (thinkingOpen) {
+        thinkingOpen = false;
+        this.deps.emit({ type: 'tokens', id, text: '', think: true, think_done: true });
+      }
+    };
 
     const emitPart = (part: { text: string; think: boolean }) => {
       if (!part.text) return;
       if (ttftMs === null) ttftMs = Math.round(performance.now() - t0);
-      if (part.think) reasoning += part.text;
-      else text += part.text;
+      if (part.think) {
+        thinkingOpen = true;
+        reasoning += part.text;
+      } else {
+        closeThinking();
+        text += part.text;
+      }
       this.deps.emit({ type: 'tokens', id, text: part.text, think: part.think });
+    };
+
+    const processLine = (rawLine: string) => {
+      const line = rawLine.trim();
+      if (!line.startsWith('data:')) return;
+      const payload = line.slice(5).trim();
+      if (!payload || payload === '[DONE]') return;
+      let chunk: Record<string, unknown>;
+      try {
+        chunk = JSON.parse(payload) as Record<string, unknown>;
+      } catch {
+        return;
+      }
+      if (chunk.error) {
+        const errObj = chunk.error as { message?: unknown };
+        const msg = typeof chunk.error === 'string' ? chunk.error : typeof errObj?.message === 'string' ? errObj.message : JSON.stringify(chunk.error).slice(0, 200);
+        throw new Error(`${providerLabel(provider, baseUrl)} stream error: ${msg}`);
+      }
+      const usage = chunk.usage as { prompt_tokens?: number; completion_tokens?: number; prompt_tokens_details?: { cached_tokens?: number } } | undefined;
+      if (usage) {
+        if (typeof usage.prompt_tokens === 'number') promptTokens = usage.prompt_tokens;
+        if (typeof usage.completion_tokens === 'number') completionTokens = usage.completion_tokens;
+        if (typeof usage.prompt_tokens_details?.cached_tokens === 'number') cachedTokens = usage.prompt_tokens_details.cached_tokens;
+      }
+      const choices = chunk.choices as { delta?: Record<string, unknown> }[] | undefined;
+      const delta = choices?.[0]?.delta;
+      if (!delta) return;
+      const rChunk = typeof delta.reasoning_content === 'string' ? delta.reasoning_content : typeof delta.reasoning === 'string' ? delta.reasoning : '';
+      if (rChunk) emitPart({ text: rChunk, think: true });
+      if (typeof delta.content === 'string' && delta.content.length > 0) {
+        for (const p of splitter.push(delta.content)) emitPart(p);
+      }
+      const tcs = delta.tool_calls as { index?: number; id?: string; extra_content?: Record<string, unknown>; function?: { name?: string; arguments?: string } }[] | undefined;
+      if (Array.isArray(tcs)) {
+        for (const tc of tcs) {
+          let idx: number;
+          if (typeof tc.index === 'number') {
+            idx = tc.index;
+            if (idx >= nextAutoIdx) nextAutoIdx = idx + 1;
+          } else if (tc.id && toolIdToIdx.has(tc.id)) {
+            idx = toolIdToIdx.get(tc.id)!;
+          } else if (tc.id) {
+            idx = nextAutoIdx++;
+            toolIdToIdx.set(tc.id, idx);
+          } else {
+            idx = nextAutoIdx > 0 ? nextAutoIdx - 1 : 0;
+          }
+          const cur = toolMap.get(idx) ?? { id: tc.id ?? `call_${idx}`, name: '', argsJson: '' };
+          if (tc.id) {
+            cur.id = tc.id;
+            toolIdToIdx.set(tc.id, idx);
+          }
+          if (tc.extra_content && typeof tc.extra_content === 'object') {
+            cur.extraContent = { ...(cur.extraContent ?? {}), ...tc.extra_content };
+          }
+          if (tc.function?.name) cur.name += tc.function.name;
+          if (tc.function?.arguments) cur.argsJson += tc.function.arguments;
+          toolMap.set(idx, cur);
+        }
+      }
     };
 
     const reader = res.body.getReader();
@@ -762,48 +991,18 @@ export class ExternalBackend {
         sseBuf += decoder.decode(value, { stream: true });
         let nl = sseBuf.indexOf('\n');
         while (nl !== -1) {
-          const line = sseBuf.slice(0, nl).trim();
+          const line = sseBuf.slice(0, nl);
           sseBuf = sseBuf.slice(nl + 1);
           nl = sseBuf.indexOf('\n');
-          if (!line.startsWith('data:')) continue;
-          const payload = line.slice(5).trim();
-          if (payload === '[DONE]') continue;
-          let chunk: Record<string, unknown>;
-          try {
-            chunk = JSON.parse(payload) as Record<string, unknown>;
-          } catch {
-            continue;
-          }
-          const usage = chunk.usage as { prompt_tokens?: number; completion_tokens?: number } | undefined;
-          if (usage) {
-            if (typeof usage.prompt_tokens === 'number') promptTokens = usage.prompt_tokens;
-            if (typeof usage.completion_tokens === 'number') completionTokens = usage.completion_tokens;
-          }
-          const choices = chunk.choices as { delta?: Record<string, unknown> }[] | undefined;
-          const delta = choices?.[0]?.delta;
-          if (!delta) continue;
-          const rChunk = typeof delta.reasoning_content === 'string' ? delta.reasoning_content : typeof delta.reasoning === 'string' ? delta.reasoning : '';
-          if (rChunk) emitPart({ text: rChunk, think: true });
-          if (typeof delta.content === 'string' && delta.content.length > 0) {
-            for (const p of splitter.push(delta.content)) emitPart(p);
-          }
-          const tcs = delta.tool_calls as { index?: number; id?: string; extra_content?: Record<string, unknown>; function?: { name?: string; arguments?: string } }[] | undefined;
-          if (Array.isArray(tcs)) {
-            for (const tc of tcs) {
-              const idx = typeof tc.index === 'number' ? tc.index : 0;
-              const cur = toolMap.get(idx) ?? { id: tc.id ?? `call_${idx}`, name: '', argsJson: '' };
-              if (tc.id) cur.id = tc.id;
-              if (tc.extra_content && typeof tc.extra_content === 'object') {
-                cur.extraContent = { ...(cur.extraContent ?? {}), ...tc.extra_content };
-              }
-              if (tc.function?.name) cur.name += tc.function.name;
-              if (tc.function?.arguments) cur.argsJson += tc.function.arguments;
-              toolMap.set(idx, cur);
-            }
-          }
+          processLine(line);
         }
       }
+      sseBuf += decoder.decode();
+      if (sseBuf.trim()) {
+        for (const tail of sseBuf.split('\n')) processLine(tail);
+      }
       for (const p of splitter.flush()) emitPart(p);
+      closeThinking();
     } finally {
       reader.releaseLock();
     }
@@ -817,7 +1016,7 @@ export class ExternalBackend {
       this.deps.emit({ type: 'external_quota', quotas: this.getQuotaSnapshot() });
     }
     if (completionTokens === 0 && text.length > 0) completionTokens = Math.max(1, Math.round((text.length + reasoning.length) / 4));
-    return { text, reasoning, toolCalls, ttftMs, promptTokens, completionTokens };
+    return { text, reasoning, toolCalls, ttftMs, promptTokens, completionTokens, cachedTokens };
   }
 
   private async runGenerate(msg: Record<string, unknown>): Promise<void> {
@@ -836,6 +1035,8 @@ export class ExternalBackend {
     let ttftMs: number | null = null;
     let totalTokens = 0;
     let promptTokens = 0;
+    let cachedTokens = 0;
+    let genStarted = false;
     let actions = 0;
     let linesAdded = 0;
     let linesRemoved = 0;
@@ -847,20 +1048,36 @@ export class ExternalBackend {
       await this.deps.ensureEngineUnloaded();
 
       const messages = this.toOaiMessages(msg.messages);
+      let pcAgreed = false;
+      let shotScale = { sx: 1, sy: 1 };
       if (isPc) {
         this.pcSessions.add(id);
         await this.deps.engineRequest({ type: 'pc_arm', id: `arm-${id}`, on: true }, ['pc_arm_result'], 5_000).catch(() => {});
-        const hasSys = messages.some((m) => m.role === 'system');
-        if (!hasSys) messages.unshift({ role: 'system', content: PC_SYSTEM });
+        const hasPcSys = messages.some((m) => m.role === 'system' && typeof m.content === 'string' && m.content.includes('PC Maxxer running on Linux'));
+        if (!hasPcSys) messages.unshift({ role: 'system', content: PC_SYSTEM });
         const look = await this.deps.engineRequest({ type: 'pc_look', id: `look-${id}` }, ['pc_look_result'], 10_000).catch(() => ({ ok: false, text: 'Screen controls unavailable.' }));
         const parts: OaiContentPart[] = [{ type: 'text', text: `[Screen now]\n${String(look.text ?? '')}` }];
         if (this.cfg.vision && this.cfg.pcScreenshot) {
           const shot = await this.deps.engineRequest({ type: 'pc_screenshot', id: `shot-${id}`, max_width: 1280 }, ['pc_screenshot_result'], 10_000).catch((): Record<string, unknown> => ({ ok: false }));
           if (shot.ok && typeof shot.data_url === 'string') {
+            shotScale = updateShotScale(shot, shotScale);
+            if (Number(shot.width) > 0 && Number(shot.height) > 0) {
+              parts.push({ type: 'text', text: `[Screenshot ${shot.width}x${shot.height}]` });
+            }
             parts.push({ type: 'image_url', image_url: { url: shot.data_url } });
           }
         }
-        messages.push({ role: 'user', content: parts });
+        const last = messages[messages.length - 1];
+        if (last && last.role === 'user') {
+          const existing: OaiContentPart[] = Array.isArray(last.content)
+            ? [...last.content]
+            : last.content
+              ? [{ type: 'text', text: String(last.content) }]
+              : [];
+          last.content = [...existing, ...parts];
+        } else {
+          messages.push({ role: 'user', content: parts });
+        }
       } else if (agent && !messages.some((m) => m.role === 'system')) {
         messages.unshift({ role: 'system', content: `${TOOLS_SYSTEM}\nWorking folder: ${workspace}` });
       }
@@ -871,15 +1088,22 @@ export class ExternalBackend {
         const u = this.rateLimiter.usage(this.cfg.model);
         if (q.rpd > 0) maxSteps = Math.max(1, Math.min(maxSteps, Math.max(1, q.rpd - u.rpdUsed)));
       }
+      const allowedTools = isPc ? ALLOWED_PC_TOOLS : agent ? ALLOWED_GENERAL_TOOLS : new Set<string>();
       for (let step = 0; step < maxSteps; step++) {
         if (ac.signal.aborted) {
           cancelled = true;
           break;
         }
-        const turn = await this.streamTurn(id, messages, tools, ac.signal, t0);
+        const turn = await this.streamTurn(id, messages, tools, ac.signal, t0, () => {
+          if (!genStarted) {
+            genStarted = true;
+            this.deps.emit({ type: 'gen_start', id, prompt_tokens: promptTokens, prefilled_tokens: cachedTokens });
+          }
+        });
         if (ttftMs === null && turn.ttftMs !== null) ttftMs = turn.ttftMs;
         totalTokens += turn.completionTokens;
         if (turn.promptTokens > 0) promptTokens = turn.promptTokens;
+        if (turn.cachedTokens > 0) cachedTokens = turn.cachedTokens;
         this.deps.emit({ type: 'turn_end', id, step, calls: turn.toolCalls.length, retry: false });
 
         if (turn.toolCalls.length === 0) break;
@@ -904,28 +1128,58 @@ export class ExternalBackend {
           const tc = turn.toolCalls[k];
           const cid = tc.id || `${id}.${step}.${k}`;
           let parsedArgs: Record<string, string> = {};
+          let parseFailed = false;
           try {
-            const raw = JSON.parse(tc.argsJson || '{}') as Record<string, unknown>;
-            for (const [ak, av] of Object.entries(raw)) {
-              if (av !== undefined && av !== null) parsedArgs[ak] = typeof av === 'string' ? av : JSON.stringify(av);
+            const raw = JSON.parse(tc.argsJson || '{}') as unknown;
+            if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+              parseFailed = true;
+            } else {
+              for (const [ak, av] of Object.entries(raw as Record<string, unknown>)) {
+                if (av !== undefined && av !== null) parsedArgs[ak] = typeof av === 'string' ? av : JSON.stringify(av);
+              }
             }
           } catch {
-            parsedArgs = {};
+            parseFailed = true;
           }
 
           this.deps.emit({ type: 'tool_call', id, call: cid, name: tc.name, kind: toolKind(tc.name), label: toolLabel(tc.name), args: parsedArgs });
 
-          if (needsApproval(tc.name, bypass, always)) {
-            const preview = tc.name === 'shell' ? parsedArgs.command ?? '' : parsedArgs.path ?? '';
+          if (parseFailed) {
+            const badText = 'Error: malformed JSON arguments for tool call. Retry with valid JSON object arguments.';
+            this.deps.emit({ type: 'tool_result', id, call: cid, ok: false, title: 'Invalid tool arguments', detail: badText, model: badText });
+            messages.push({ role: 'tool', tool_call_id: cid, content: badText });
+            continue;
+          }
+
+          if (!allowedTools.has(tc.name)) {
+            const blockedText = `Tool '${tc.name}' is not available in this mode.`;
+            this.deps.emit({ type: 'tool_result', id, call: cid, ok: false, title: 'Blocked tool', detail: blockedText, model: blockedText });
+            messages.push({ role: 'tool', tool_call_id: cid, content: blockedText });
+            continue;
+          }
+
+          const browserAction = (parsedArgs.action ?? '').trim().toLowerCase();
+          const isUpload = tc.name === 'browser' && browserAction === 'upload';
+
+          if (needsApproval(tc.name, parsedArgs, workspace, bypass, always)) {
+            const preview = tc.name === 'shell'
+              ? parsedArgs.command ?? ''
+              : tc.name === 'browser'
+                ? `${parsedArgs.action ?? ''} ${parsedArgs.url || parsedArgs.path || parsedArgs.text || parsedArgs.ref || ''}`.trim()
+                : parsedArgs.path ?? '';
             this.deps.emit({ type: 'tool_ask', id, call: cid, name: tc.name, kind: toolKind(tc.name), label: toolLabel(tc.name), args: parsedArgs, preview });
             const dec = await this.waitForUser(id, cid, ac.signal);
+            if (dec.cancelled || ac.signal.aborted) {
+              cancelled = true;
+              break;
+            }
             if (!dec.allow) {
               const deniedText = 'The user declined this action.';
               this.deps.emit({ type: 'tool_result', id, call: cid, ok: false, denied: true, title: `${toolLabel(tc.name)} declined`, detail: '', model: deniedText });
               messages.push({ role: 'tool', tool_call_id: cid, content: deniedText });
               continue;
             }
-            if (dec.always) always.add(tc.name);
+            if (dec.always && !isUpload) always.add(tc.name);
           }
 
           this.deps.emit({ type: 'tool_start', id, call: cid });
@@ -949,6 +1203,7 @@ export class ExternalBackend {
             title = 'You answered';
             detail = String(ans.text ?? '');
             modelText = `The user answered: ${detail}`;
+            if (isPc) pcAgreed = isAffirmativeAnswer(detail);
           } else if (tc.name === 'browser') {
             const r = await this.deps.runBrowserTool({ id, call: cid, name: tc.name, args: parsedArgs, workspace });
             ok = r.ok;
@@ -956,8 +1211,12 @@ export class ExternalBackend {
             detail = r.text;
             modelText = r.model ?? r.text;
             resPath = r.path;
-          } else if (tc.name === 'computer') {
-            const r = await this.deps.engineRequest({ type: 'pc_exec', id: `pce-${cid}`, name: 'computer', args: parsedArgs, bypass: true }, ['pc_exec_result'], 30_000).catch((e: Error) => ({ ok: false, title: 'PC error', detail: e.message, model: e.message }));
+          } else if (isPc && tc.name === 'computer') {
+            const execArgs = scaleShotCoords({ ...parsedArgs }, shotScale.sx, shotScale.sy);
+            const hadConfirmed = execArgs.confirmed !== undefined && String(execArgs.confirmed).trim().toLowerCase() === 'true';
+            if (execArgs.confirmed !== undefined && !pcAgreed) delete execArgs.confirmed;
+            const r = await this.deps.engineRequest({ type: 'pc_exec', id: `pce-${cid}`, name: 'computer', args: execArgs, bypass: true }, ['pc_exec_result'], 30_000).catch((e: Error) => ({ ok: false, title: 'PC error', detail: e.message, model: e.message }));
+            if (hadConfirmed && pcAgreed) pcAgreed = false;
             ok = Boolean(r.ok);
             title = String(r.title ?? title);
             detail = String(r.detail ?? '');
@@ -997,13 +1256,16 @@ export class ExternalBackend {
         if (isPc && attachShotAfter && this.cfg.vision && this.cfg.pcScreenshot && !ac.signal.aborted) {
           const shot = await this.deps.engineRequest({ type: 'pc_screenshot', id: `shot-${id}-${step}`, max_width: 1280 }, ['pc_screenshot_result'], 10_000).catch((): Record<string, unknown> => ({ ok: false }));
           if (shot.ok && typeof shot.data_url === 'string') {
+            shotScale = updateShotScale(shot, shotScale);
+            const dimLabel = Number(shot.width) > 0 && Number(shot.height) > 0 ? ` (${shot.width}x${shot.height})` : '';
             messages.push({
               role: 'user',
               content: [
-                { type: 'text', text: '[Updated screenshot after action]' },
+                { type: 'text', text: `[Updated screenshot after action${dimLabel}]` },
                 { type: 'image_url', image_url: { url: shot.data_url } },
               ],
             });
+            pruneOldScreenshots(messages, 2);
           }
         }
       }
@@ -1018,6 +1280,7 @@ export class ExternalBackend {
           tok_s: Number((totalTokens / elapsedS).toFixed(1)),
           tokens: totalTokens,
           prompt_tokens: promptTokens,
+          prefilled_tokens: cachedTokens,
           actions,
           files_changed: changedFiles.size,
           lines_added: linesAdded,
@@ -1034,7 +1297,9 @@ export class ExternalBackend {
       this.active.delete(id);
       if (isPc) {
         this.pcSessions.delete(id);
-        void this.deps.engineRequest({ type: 'pc_arm', id: `disarm-${id}`, on: false }, ['pc_arm_result'], 3_000).catch(() => {});
+        if (this.pcSessions.size === 0) {
+          void this.deps.engineRequest({ type: 'pc_arm', id: `disarm-${id}`, on: false }, ['pc_arm_result'], 3_000).catch(() => {});
+        }
       }
     }
   }

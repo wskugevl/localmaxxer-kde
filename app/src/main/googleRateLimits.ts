@@ -82,6 +82,12 @@ export function lookupGoogleQuota(modelId: string): GoogleModelQuota {
   const exact = BY_ID.get(id);
   if (exact) return exact;
 
+  for (const pat of ZERO_QUOTA_PATTERNS) {
+    if (pat.re.test(id)) {
+      return { id, name: pat.name, rpm: 0, tpm: 0, rpd: 0, freeTier: false, known: true, note: 'Not available on Free Tier (0/0)' };
+    }
+  }
+
   // Ordered specific rules before broad patterns
   if (id.startsWith('gemini-3.5-flash-lite')) return BY_ID.get('gemini-3.5-flash-lite')!;
   if (id.startsWith('gemini-3.1-flash-lite') && !id.includes('image') && !id.includes('tts')) return BY_ID.get('gemini-3.1-flash-lite')!;
@@ -94,12 +100,6 @@ export function lookupGoogleQuota(modelId: string): GoogleModelQuota {
   if (id.startsWith('gemini-3-flash') && !id.includes('live')) return BY_ID.get('gemini-3-flash-preview')!;
   if (id.startsWith('gemini-2.5-flash-lite')) return BY_ID.get('gemini-2.5-flash-lite')!;
   if (id.startsWith('gemini-robotics-er-2')) return BY_ID.get('gemini-robotics-er-2-preview')!;
-
-  for (const pat of ZERO_QUOTA_PATTERNS) {
-    if (pat.re.test(id)) {
-      return { id, name: pat.name, rpm: 0, tpm: 0, rpd: 0, freeTier: false, known: true, note: 'Not available on Free Tier (0/0)' };
-    }
-  }
 
   return { id, name: modelId.trim(), rpm: 5, tpm: 250_000, rpd: 20, freeTier: true, known: false, note: 'Conservative fallback (5/250K/20)' };
 }
@@ -226,7 +226,9 @@ export class GoogleRateLimiter {
       for (const [k, v] of this.rpdCounts.entries()) {
         if (v > 0) counts[k] = v;
       }
-      fs.writeFileSync(file, JSON.stringify({ date: this.rpdDate, counts }, null, 2), { mode: 0o600 });
+      const tmp = `${file}.tmp.${process.pid}.${Date.now()}`;
+      fs.writeFileSync(tmp, JSON.stringify({ date: this.rpdDate, counts }, null, 2), { mode: 0o600 });
+      fs.renameSync(tmp, file);
     } catch {
     }
   }
@@ -354,7 +356,7 @@ export class GoogleRateLimiter {
     return { action: 'allow' };
   }
 
-  recordStart(modelId: string, estInputTokens: number): { bucket: string; entry: TpmEntry } {
+  recordStart(modelId: string, estInputTokens: number, countRpd = true): { bucket: string; entry: TpmEntry } {
     this.ensureLoaded();
     const now = this.now();
     const q = lookupGoogleQuota(modelId);
@@ -362,8 +364,10 @@ export class GoogleRateLimiter {
     rpm.push(now);
     const entry: TpmEntry = { ts: now, tokens: Math.max(1, estInputTokens) };
     tpm.push(entry);
-    this.rpdCounts.set(q.id, (this.rpdCounts.get(q.id) ?? 0) + 1);
-    this.save();
+    if (countRpd) {
+      this.rpdCounts.set(q.id, (this.rpdCounts.get(q.id) ?? 0) + 1);
+      this.save();
+    }
     return { bucket: q.id, entry };
   }
 

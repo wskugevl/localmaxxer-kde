@@ -26,10 +26,18 @@ function checkOf(key: Buffer): string {
 
 function writeAtomic(file: string, data: Buffer | string): void {
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  const tmp = `${file}.tmp`;
-  fs.writeFileSync(tmp, data);
-  fs.renameSync(tmp, file);
+  const tmp = `${file}.tmp.${process.pid}.${crypto.randomBytes(4).toString('hex')}`;
+  try {
+    fs.writeFileSync(tmp, data, { mode: 0o600 });
+    fs.chmodSync(tmp, 0o600);
+    fs.renameSync(tmp, file);
+  } catch (e) {
+    fs.rmSync(tmp, { force: true });
+    throw e;
+  }
 }
+
+const HEX64 = /^[0-9a-f]{64}$/i;
 
 export function validPin(pin: unknown): pin is string {
   return typeof pin === 'string' && /^\d{4,8}$/.test(pin);
@@ -79,8 +87,8 @@ export class Vault {
     return JSON.parse(Buffer.concat([d.update(buf.subarray(33)), d.final()]).toString('utf8')) as Record<string, unknown>;
   }
 
-  seal(buf: Buffer): Buffer {
-    if (!this.key) return Buffer.concat([Buffer.from('LMXP1'), buf]);
+  seal(buf: Buffer, encrypt: boolean = !!this.key): Buffer {
+    if (!encrypt || !this.key) return Buffer.concat([Buffer.from('LMXP1'), buf]);
     const iv = crypto.randomBytes(12);
     const c = crypto.createCipheriv('aes-256-gcm', this.key, iv);
     const ct = Buffer.concat([c.update(buf), c.final()]);
@@ -105,10 +113,7 @@ export class Vault {
       try {
         const plain = this.open(fs.readFileSync(f));
         if (!plain) continue;
-        const k = this.key;
-        if (!encrypt) this.key = null;
-        writeAtomic(f, this.seal(plain));
-        this.key = k;
+        writeAtomic(f, this.seal(plain, encrypt));
       } catch {
       }
     }
@@ -127,7 +132,9 @@ export class Vault {
     const l = this.readLock();
     if (!l) return { ok: true, data: {} };
     const key = derive(pin, Buffer.from(l.salt, 'base64'));
-    const good = crypto.timingSafeEqual(Buffer.from(checkOf(key), 'hex'), Buffer.from(l.check, 'hex'));
+    const want = Buffer.from(checkOf(key), 'hex');
+    const have = typeof l.check === 'string' && HEX64.test(l.check) ? Buffer.from(l.check, 'hex') : Buffer.alloc(0);
+    const good = have.length === want.length && crypto.timingSafeEqual(want, have);
     if (!good) {
       l.fails += 1;
       writeAtomic(this.lockPath, JSON.stringify(l));
@@ -236,7 +243,14 @@ export function wipeNow(): boolean {
   const job = readWipe();
   if (!job) return true;
   const left = erase(job);
-  return !left.trees.length && !left.files.length;
+  const clean = !left.trees.length && !left.files.length;
+  if (clean) {
+    try {
+      fs.rmSync(MARKER, { force: true });
+    } catch {
+    }
+  }
+  return clean;
 }
 
 export function runPendingWipe(): void {

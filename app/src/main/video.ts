@@ -8,6 +8,7 @@ import { showLine, syntaxProblem } from './scriptCheck';
 
 const RUNNER_FILES: Record<string, string> = {
   '/video.html': 'text/html; charset=utf-8',
+  '/js/dom.js': 'text/javascript; charset=utf-8',
   '/js/videoRunner.js': 'text/javascript; charset=utf-8',
   '/js/mp4.js': 'text/javascript; charset=utf-8',
   '/js/videoKit.js': 'text/javascript; charset=utf-8',

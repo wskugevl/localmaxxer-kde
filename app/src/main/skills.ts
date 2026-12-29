@@ -70,6 +70,14 @@ async function sizeOf(dir: string): Promise<{ files: number; bytes: number }> {
   return { files, bytes };
 }
 
+export async function noSymlink(p: string): Promise<boolean> {
+  try {
+    return !(await fs.lstat(p)).isSymbolicLink();
+  } catch {
+    return false;
+  }
+}
+
 export class Skills {
   constructor(private readonly root: () => string) {}
 
@@ -126,9 +134,12 @@ export class Skills {
       if (/^skill\.md$/i.test(path.basename(file))) {
         for (const d of EXTRA_DIRS) {
           const src = path.join(path.dirname(file), d);
+          const top = await fs.lstat(src).catch(() => null);
+          if (!top || !top.isDirectory()) continue;
           const s = await sizeOf(src).catch(() => null);
           if (!s || !s.files || s.files + extras > MAX_EXTRA_FILES || s.bytes > MAX_EXTRA_BYTES) continue;
-          await fs.cp(src, path.join(fresh, d), { recursive: true, verbatimSymlinks: true });
+          // Symlinks may point outside the skill (e.g. ~/.ssh): never copy them.
+          await fs.cp(src, path.join(fresh, d), { recursive: true, verbatimSymlinks: true, filter: noSymlink });
           extras += s.files;
         }
       }

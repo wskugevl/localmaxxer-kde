@@ -72,6 +72,12 @@ export function resolveWakeWordPython(explicit?: string): string | null {
   return null;
 }
 
+export function isValidPythonPath(p: string): boolean {
+  if (p === '') return true;
+  if (/[\0\r\n]/.test(p)) return false;
+  return /^python3?(\.\d+)*$/.test(path.basename(p));
+}
+
 export class WakeWordService extends EventEmitter {
   private cfg: WakeWordConfig;
   private proc: ChildProcessWithoutNullStreams | null = null;
@@ -167,13 +173,18 @@ export class WakeWordService extends EventEmitter {
     this.proc = child;
     this.detail = 'Starting…';
 
-    child.stdout.on('data', (chunk: Buffer) => this.onData(chunk));
+    child.stdin.on('error', () => {});
+    child.stdout.on('data', (chunk: Buffer) => {
+      if (this.proc === child) this.onData(chunk);
+    });
     child.stderr.on('data', (chunk: Buffer) => {
       const line = chunk.toString('utf8').trim();
       if (line) this.emit('log', line);
     });
     child.on('exit', (code) => {
-      if (this.proc === child) this.proc = null;
+      // Ignore a previous instance exiting after stop(); start() (it must not null the new proc or schedule a restart).
+      if (this.proc !== child) return;
+      this.proc = null;
       if (this.stopping || !this.cfg.enabled) return;
       this.restarts += 1;
       const waitMs = Math.min(30_000, 1000 * 2 ** Math.min(this.restarts - 1, 5));
@@ -184,6 +195,7 @@ export class WakeWordService extends EventEmitter {
       }, waitMs);
     });
     child.on('error', (err) => {
+      if (this.proc !== child) return;
       this.detail = err.message;
       this.emit('log', `wakeword error: ${err.message}`);
     });
@@ -275,7 +287,7 @@ export class WakeWordService extends EventEmitter {
       ...(typeof patch.vadThreshold === 'number' && Number.isFinite(patch.vadThreshold) ? { vadThreshold: Math.min(0.95, Math.max(0, patch.vadThreshold)) } : {}),
       ...(typeof patch.patience === 'number' && Number.isFinite(patch.patience) ? { patience: Math.min(10, Math.max(1, Math.round(patch.patience))) } : {}),
       ...(typeof patch.sound === 'boolean' ? { sound: patch.sound } : {}),
-      ...(typeof patch.pythonPath === 'string' ? { pythonPath: patch.pythonPath } : {}),
+      ...(typeof patch.pythonPath === 'string' && isValidPythonPath(patch.pythonPath.trim()) ? { pythonPath: patch.pythonPath.trim() } : {}),
       ...(typeof patch.audioSource === 'string' ? { audioSource: patch.audioSource } : {}),
     };
     const needRestart =
