@@ -185,7 +185,7 @@ export function createPanel(deps: PanelDeps) {
   function tickTimes() {
     for (const n of body.querySelectorAll<HTMLElement>('[data-since]')) n.textContent = ago(Date.now() - Number(n.dataset.since));
   }
-  setInterval(() => {
+  const tickTimer = window.setInterval(() => {
     if (open && tab === 'tasks') tickTimes();
   }, 1000);
   let queued: ReturnType<typeof setTimeout> | null = null;
@@ -211,12 +211,13 @@ export function createPanel(deps: PanelDeps) {
   const ro = new ResizeObserver(() => syncBounds());
   ro.observe(bpView);
   ro.observe(el);
-  window.addEventListener('resize', () => {
+  const onWinResize = () => {
     syncBounds();
     window.setTimeout(syncBounds, 120);
     window.setTimeout(syncBounds, 400);
-  });
-  window.setInterval(() => {
+  };
+  window.addEventListener('resize', onWinResize);
+  const boundsTimer = window.setInterval(() => {
     if (open && tab === 'browser') syncBounds();
   }, 500);
 
@@ -713,6 +714,18 @@ export function createPanel(deps: PanelDeps) {
       if (open && tab === 'media') render();
     },
     wasOpen: () => store.load<boolean>('panelOpen', false),
+    dispose() {
+      window.clearInterval(tickTimer);
+      window.clearInterval(boundsTimer);
+      if (queued) clearTimeout(queued);
+      queued = null;
+      ro.disconnect();
+      window.removeEventListener('resize', onWinResize);
+      if (lastBounds !== 'null') {
+        lastBounds = 'null';
+        void window.lmx.browserBounds(null);
+      }
+    },
   };
 }
 

@@ -28,13 +28,23 @@ export function onSaveFailed(cb: () => void): void {
 export async function openBook(): Promise<void> {
   const text = await window.lmx.bookLoad();
   if (text) {
-    vault = JSON.parse(text) as Record<string, unknown>;
+    try {
+      const parsed = JSON.parse(text) as unknown;
+      vault = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : {};
+    } catch {
+      vault = {};
+    }
     return;
   }
   const old: Record<string, unknown> = {};
   for (const k of SECURE) {
     const raw = localStorage.getItem(`lmx.${k}`);
-    if (raw !== null) old[k] = JSON.parse(raw);
+    if (raw !== null) {
+      try {
+        old[k] = JSON.parse(raw);
+      } catch {
+      }
+    }
   }
   const next = JSON.stringify(old);
   if (!(await window.lmx.bookSave(next)) || (await window.lmx.bookLoad()) !== next) return;

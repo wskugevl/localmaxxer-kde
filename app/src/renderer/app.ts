@@ -151,16 +151,25 @@ async function boot(): Promise<void> {
   else await store.openBook();
   void initDownloads();
 
+  let disposeMain: (() => void) | null = null;
+  const openMain = (r: { hw: HwReport; bench: Bench | null; plan: Plan; modelId: string | null }) => {
+    disposeMain?.();
+    disposeMain = runMain(root, r, () => {
+      disposeMain?.();
+      disposeMain = null;
+      start('scan');
+    });
+  };
   const start = (step: 'welcome' | 'scan') =>
     runOnboarding(root, step, (r) => {
-      runMain(root, r, () => start('scan'));
+      openMain(r);
     });
 
   const hw = store.load<HwReport | null>('hw', null);
   const plan = store.load<Plan | null>('plan', null);
   const bench = store.load<Bench | null>('bench', null);
   if (store.load<boolean>('onboarded', false) && hw && plan && !window.lmx.onboard) {
-    runMain(root, { hw: demoHw(hw), bench, plan: demoPlan(plan), modelId: store.load<string | null>('model', null) }, () => start('scan'));
+    openMain({ hw: demoHw(hw), bench, plan: demoPlan(plan), modelId: store.load<string | null>('model', null) });
     if (!window.lmx.demo) void intro.then(() => inTime(early ?? askUpdate())).then(async (u) => {
       if (u && (await showNewVersion(u))) window.dispatchEvent(new CustomEvent('lmx:update-now', { detail: u }));
     });

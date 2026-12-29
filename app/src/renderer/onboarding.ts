@@ -331,9 +331,12 @@ export function runOnboarding(root: HTMLElement, startAt: Step, onDone: (r: Onbo
         h('button', { class: 'btn btn-ghost', onclick: () => show(afterLock) }, on ? 'Continue' : 'Skip for now'),
         on ? null : h('button', { class: 'btn btn-primary', onclick: async () => {
           const ok = await setupPin(async (pin) => {
+            const prevOnboarded = store.load<boolean>('onboarded', false);
+            store.save('onboarded', true);
             const data = store.secureData();
             const done = await window.lmx.lockEnable(pin, data, store.plainSnapshot());
             if (done) store.useVault(data);
+            else store.save('onboarded', prevOnboarded);
             return done;
           });
           if (ok) show(afterLock);

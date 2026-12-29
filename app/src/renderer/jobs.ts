@@ -88,8 +88,14 @@ function parseField(f: string, lo: number, hi: number, names?: string[]): Set<nu
       b = stepRaw ? hi : a;
     }
     if (Number.isNaN(a) || Number.isNaN(b)) return null;
-    if (hi === 6 && b === 7) b = 6;
-    if (hi === 6 && a === 7) a = 0;
+    if (hi === 6 && !rangeRaw.includes('-') && a === 7) {
+      a = 0;
+      if (!stepRaw) b = 0;
+    }
+    if (hi === 6 && b === 7 && a >= lo && a <= 7) {
+      for (let v = a; v <= 7; v += step) out.add(v === 7 ? 0 : v);
+      continue;
+    }
     if (a < lo || b > hi || a > b) return null;
     for (let v = a; v <= b; v += step) out.add(v);
   }
@@ -325,8 +331,11 @@ export function jobPage(job: Job, deps: JobPageDeps, rerender: () => void): HTML
     const same = (list: number[]) => (days.length ? days : order).slice().sort().join() === list.slice().sort().join();
     detail = h('div', { class: 'jb-detail' },
       h('div', { class: 'jb-times' },
-        ...(s.times ?? ['07:00']).map((t, i) => h('span', { class: 'jb-time-wrap' }, timeInput(t, (v) => (s.times![i] = v)),
-          (s.times?.length ?? 0) > 1 ? h('button', { class: 'jb-x', type: 'button', title: 'Remove this time', onclick: () => { s.times!.splice(i, 1); save(); rerender(); } }, icon('close', 11)) : null)),
+        ...(s.times ?? ['07:00']).map((t, i) => h('span', { class: 'jb-time-wrap' }, timeInput(t, (v) => {
+          if (!s.times) s.times = ['07:00'];
+          s.times[i] = v;
+        }),
+          (s.times?.length ?? 0) > 1 ? h('button', { class: 'jb-x', type: 'button', title: 'Remove this time', onclick: () => { s.times?.splice(i, 1); save(); rerender(); } }, icon('close', 11)) : null)),
         h('button', { class: 'jb-add', type: 'button', title: 'Add another time', 'aria-label': 'Add another time', onclick: () => { s.times = [...(s.times ?? ['07:00']), '18:00']; save(); rerender(); } }, icon('plus', 15)),
       ),
       h('div', { class: 'jb-days' },

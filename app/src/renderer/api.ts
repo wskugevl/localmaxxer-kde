@@ -258,6 +258,7 @@ export interface UpdateInfo {
   newer: boolean;
   notes: string;
   asset: { name: string; url: string; size: number } | null;
+  sha256Url?: string | null;
   configured: boolean;
   installable: boolean;
   error?: string;

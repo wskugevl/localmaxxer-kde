@@ -128,7 +128,7 @@ function table(header: string, sep: string, rows: string[]): HTMLElement {
 
 function grid(heads: string[], sep: string[], rows: string[][]): HTMLElement {
   const aligns = sep.map((a) => (a.startsWith(':') && a.endsWith(':') ? 'center' : a.endsWith(':') ? 'right' : 'left'));
-  const cell = (tag: 'th' | 'td', text: string, k: number) => h(tag, { style: { textAlign: aligns[k] ?? 'left' } }, ...inline(text));
+  const cell = (tag: 'th' | 'td', text: string, k: number) => h(tag, { style: { 'text-align': aligns[k] ?? 'left' } }, ...inline(text));
   const body = rows.map((cs) => {
     return h('tr', null, ...heads.map((_, k) => cell('td', cs[k] ?? '', k)));
   });

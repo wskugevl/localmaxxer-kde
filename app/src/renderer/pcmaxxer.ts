@@ -81,6 +81,10 @@ class Ear {
     this.starting = true;
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true, ...(deviceId && deviceId !== 'default' ? { deviceId: { exact: deviceId } } : {}) } });
+      if (!this.live) {
+        stream.getTracks().forEach((t) => t.stop());
+        return;
+      }
       this.stream = stream;
       stream.getAudioTracks()[0]?.addEventListener('ended', () => this.close());
       this.ctx = new AudioContext({ sampleRate: RATE });
@@ -283,13 +287,30 @@ function runOrb(b: PcBridge, voice: boolean): void {
     if (!wrap.matches(':hover')) hit(false);
     if (voice && click && moved <= 3) b.newInstruction();
   };
+  orb.addEventListener('click', () => {
+    if (voice && state?.nativeDrag) b.newInstruction();
+  });
   orb.addEventListener('pointerup', () => endDrag(true));
   orb.addEventListener('pointercancel', () => endDrag(false));
+  let rafId: number | null = null;
   const tick = () => {
+    rafId = null;
+    if (!voice || !listening()) {
+      ring.style.setProperty('--lvl', '0');
+      return;
+    }
     ring.style.setProperty('--lvl', Math.min(1, ear.level * 14).toFixed(3));
-    requestAnimationFrame(tick);
+    rafId = requestAnimationFrame(tick);
   };
-  if (voice) requestAnimationFrame(tick);
+  const syncRaf = () => {
+    if (voice && listening()) {
+      if (rafId === null) rafId = requestAnimationFrame(tick);
+    } else if (rafId !== null) {
+      cancelAnimationFrame(rafId);
+      rafId = null;
+      ring.style.setProperty('--lvl', '0');
+    }
+  };
   const render = (s: PcState) => {
     state = s;
     wrap.classList.toggle('native-drag', !!s.nativeDrag);
@@ -299,6 +320,7 @@ function runOrb(b: PcBridge, voice: boolean): void {
         wrap.dataset.state = 'error';
       });
     } else ear.rest();
+    syncRaf();
     paint();
   };
   b.on(render);

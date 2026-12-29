@@ -182,6 +182,8 @@ export function confirmPanic(): Promise<boolean> {
     const btn = h('button', { class: 'hold-btn', type: 'button' }, fill, label);
     const start = (e: Event) => {
       e.preventDefault();
+      if (done) return;
+      window.clearTimeout(timer);
       btn.classList.add('holding');
       timer = window.setTimeout(() => {
         done = true;
@@ -193,11 +195,13 @@ export function confirmPanic(): Promise<boolean> {
     const cancel = () => {
       if (done) return;
       window.clearTimeout(timer);
+      timer = undefined;
       btn.classList.remove('holding');
     };
     btn.addEventListener('pointerdown', start);
     btn.addEventListener('pointerup', cancel);
     btn.addEventListener('pointerleave', cancel);
+    btn.addEventListener('pointercancel', cancel);
     const m = modal(
       h('div', { class: 'modal-body panic-body' },
         h('div', { class: 'panic-ic' }, icon('alert', 22)),

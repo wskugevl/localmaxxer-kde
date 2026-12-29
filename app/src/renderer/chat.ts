@@ -74,6 +74,7 @@ interface RunOpts {
   skill?: SkillUse;
   hops?: number;
   wrap?: boolean;
+  prefetched?: boolean;
 }
 
 interface Fold {
@@ -189,7 +190,13 @@ const gbOf = (mb: number | null) => (mb === null ? '—' : `${fmt(mb / 1024, 1)}
 
 let tbCleanup: (() => void) | null = null;
 
-export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): void {
+export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): () => void {
+  const cleanups: (() => void)[] = [];
+  const addInterval = (fn: () => void, ms: number) => {
+    const id = window.setInterval(fn, ms);
+    cleanups.push(() => window.clearInterval(id));
+    return id;
+  };
   let chats: Chat[] = store
     .load<Chat[]>('chats', [])
     .map((c) => ({ ...c, updated: c.updated ?? c.created ?? Date.now(), messages: c.messages.map(reopened) }))
@@ -388,8 +395,8 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
   const model = () => (isVideoChat() ? videoModel() ?? pickedModel() : pickedModel());
   const short = (m: ModelRec | null) => m?.short ?? m?.name ?? 'the model';
   const haveModel = () => !!extCfg?.enabled || (!!model() && downloaded.has(model()!.id));
-  const ctxSteps = () => CTX_STEPS.filter((s) => s <= (model()?.context_max_model ?? 32768));
-  const ctxMax = () => model()?.context_max ?? 32768;
+  const ctxSteps = () => CTX_STEPS.filter((s) => s <= (extCfg?.enabled ? ctxMax() : model()?.context_max_model ?? 32768));
+  const ctxMax = () => (extCfg?.enabled ? Math.max(4096, extCfg.context || 32768) : model()?.context_max ?? 32768);
   const VIDEO_MIN_CTX = 32768;
   const contextLen = () => {
     const c = Math.min(store.load<number>('context', 32768), ctxMax());
@@ -1171,7 +1178,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
   }
 
   function askDelete(c: Chat) {
-    if (active && current === c) return;
+    if (active?.chat === c) return;
     if (pendingDelete === c.id) {
       dropFiles(c.messages.flatMap((x) => x.files ?? []));
       chats = chats.filter((x) => x !== c);
@@ -1251,7 +1258,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     warmPct.textContent = '100%';
     warmStale = window.setTimeout(warmHide, 900);
   };
-  on((m) => {
+  cleanups.push(on((m) => {
     if (m.type === 'load_start' || (m.type === 'model_state' && !m.loaded) || (m.type === 'engine_status' && !m.running)) warmHide();
     if (m.type !== 'warm_progress') return;
     const total = Number(m.total) || 0;
@@ -1267,7 +1274,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     warmPct.textContent = `${pct}%`;
     window.clearTimeout(warmStale);
     warmStale = window.setTimeout(warmHide, 6000);
-  });
+  }));
 
   const msgs = h('div', { class: 'msgs' });
   const transcript = h('div', { class: 'transcript' }, msgs);
@@ -1299,8 +1306,10 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     e.preventDefault();
     attachStrip.scrollLeft += e.deltaY;
   }, { passive: false });
-  new ResizeObserver(edgeAttach).observe(attachStrip);
-  const sees = () => !!model()?.vision;
+  const attachRo = new ResizeObserver(edgeAttach);
+  attachRo.observe(attachStrip);
+  cleanups.push(() => attachRo.disconnect());
+  const sees = () => (extCfg?.enabled ? !!extCfg.vision : !!model()?.vision);
   const attachBtn = h('button', { class: 'attach-btn', type: 'button', onclick: () => void addFiles(window.lmx.pickFiles()) }, icon('plus', 18));
   const renderAttach = () => {
     attachBtn.dataset.tip = sees() ? 'Add files or images' : 'Add files';
@@ -1753,7 +1762,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
   }
 
   function reuseOf(s: Stats): string | null {
-    if (!s.prompt_tokens) return null;
+    if (!s.prompt_tokens || typeof s.prefilled_tokens !== 'number' || !Number.isFinite(s.prefilled_tokens)) return null;
     return `${fmt((100 * Math.min(s.prefilled_tokens, s.prompt_tokens)) / s.prompt_tokens)}% reused`;
   }
 
@@ -2505,11 +2514,17 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     });
     if (!ok) toast('PC Maxxer (Voice) could not start. Is the engine running?');
   }
-  window.addEventListener('lmx:pcvoice', () => void startVoicePc());
-  window.addEventListener('lmx:update-now', (e) => {
+  const onPcVoice = () => void startVoicePc();
+  const onUpdateNow = (e: Event) => {
     upd = (e as CustomEvent<import('./api.js').UpdateInfo>).detail;
     openSettingsAt('about');
     if (upd.asset && upd.installable && !updNow.stage) void install();
+  };
+  window.addEventListener('lmx:pcvoice', onPcVoice);
+  window.addEventListener('lmx:update-now', onUpdateNow);
+  cleanups.push(() => {
+    window.removeEventListener('lmx:pcvoice', onPcVoice);
+    window.removeEventListener('lmx:update-now', onUpdateNow);
   });
 
   async function setChatPc(v: boolean) {
@@ -2604,7 +2619,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
   });
   sendBtn.addEventListener('click', () => (active ? stop() : void submit()));
 
-  document.addEventListener('keydown', (e) => {
+  const onGlobalKey = (e: KeyboardEvent) => {
     if (e.ctrlKey && (e.key === 'k' || e.key === 'K')) {
       e.preventDefault();
       openSearch();
@@ -2614,7 +2629,9 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     } else if (e.key === 'Escape') {
       closePicker();
     }
-  });
+  };
+  document.addEventListener('keydown', onGlobalKey);
+  cleanups.push(() => document.removeEventListener('keydown', onGlobalKey));
 
   function setBusy(busy: boolean) {
     sendBtn.replaceChildren(icon(busy ? 'stop' : 'send', 18));
@@ -2623,7 +2640,9 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     renderControls();
   }
 
+  let submitting = false;
   async function submit() {
+    if (submitting) return;
     const text = input.value.trim();
     if (!text && !pending.length) return;
     if (attaching) {
@@ -2658,26 +2677,32 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
       toast(`${short(m)} cannot make videos. Switch to Qwen 4 in the model picker.`);
       return;
     }
-    if (isVideoChat() && !current) {
-      const cid = newId('c');
-      const ws = await window.lmx.videoWorkspace(cid);
-      if (!ws) {
-        toast('Could not create a folder for this video.');
-        return;
+    submitting = true;
+    try {
+      if (isVideoChat() && !current) {
+        const cid = newId('c');
+        const ws = await window.lmx.videoWorkspace(cid);
+        if (!ws) {
+          toast('Could not create a folder for this video.');
+          return;
+        }
+        videoDraft = { id: cid, folder: ws };
       }
-      videoDraft = { id: cid, folder: ws };
+      if (!isVideoChat() && !isPcChat() && chatTools() && m?.tools !== false && !folderOf()) {
+        toast('Choose a folder for the AI to work in first.');
+        if (!(await pickFolder())) return;
+      }
+      if (active) return;
+      const files = pending;
+      const chat = ensureChat(text || files.map((f) => f.name).join(', '));
+      chat.messages.push(files.length ? { role: 'user', text, files } : { role: 'user', text });
+      pending = [];
+      renderAttach();
+      input.value = '';
+      run(chat);
+    } finally {
+      submitting = false;
     }
-    if (!isVideoChat() && !isPcChat() && chatTools() && m?.tools !== false && !folderOf()) {
-      toast('Choose a folder for the AI to work in first.');
-      if (!(await pickFolder())) return;
-    }
-    const files = pending;
-    const chat = ensureChat(text || files.map((f) => f.name).join(', '));
-    chat.messages.push(files.length ? { role: 'user', text, files } : { role: 'user', text });
-    pending = [];
-    renderAttach();
-    input.value = '';
-    run(chat);
   }
 
   function editFrom(index: number) {
@@ -2765,8 +2790,10 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
       return;
     }
     const refs = chat.messages.flatMap((x) => x.files ?? []);
-    if (filesMissing(refs)) {
-      void prefetch(refs).then(() => run(chat, opts));
+    if (!opts.prefetched && filesMissing(refs)) {
+      void prefetch(refs).then(() => {
+        if (!active) run(chat, { ...opts, prefetched: true });
+      });
       return;
     }
     if (!opts.hops && crowded(chat, effModel) && compact(chat, 'answer', opts)) return;
@@ -2790,7 +2817,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     chat.messages.push(reply);
     touch(chat);
     persist();
-    if (loadedId !== effModel.id) loading = true;
+    if (!extCfg?.enabled && loadedId !== effModel.id) loading = true;
     renderAll();
     const el = chat === current ? msgs.querySelector<HTMLElement>(`[data-i="${chat.messages.length - 1}"]`) : null;
     const body = (el?.querySelector('.agent-steps, .md') as HTMLElement | null) ?? h('div', { class: reply.agent ? 'agent-steps' : 'md' });
@@ -3046,12 +3073,12 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     const m = model();
     const lastStats = [...(current?.messages ?? [])].reverse().find((x) => x.role === 'assistant' && x.stats)?.stats;
     return {
-      model: short(m),
-      loaded: !!m && loadedId === m.id,
+      model: extCfg?.enabled ? extCfg.model : short(m),
+      loaded: extCfg?.enabled ? true : !!m && loadedId === m.id,
       used: current?.ctxUsed ?? 0,
       total: contextLen(),
       prompt: lastStats?.prompt_tokens,
-      reused: lastStats?.prefilled_tokens,
+      reused: typeof lastStats?.prefilled_tokens === 'number' && Number.isFinite(lastStats.prefilled_tokens) ? lastStats.prefilled_tokens : undefined,
       speed: lastStats?.tok_s,
       ram_mb: mem.ram_mb,
       vram_mb: mem.vram_mb,
@@ -3137,14 +3164,23 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
   appEl.insertBefore(panel.el, toastEl);
   const notesRo = new ResizeObserver(() => setNotesRight(16 + (panel.el.offsetWidth || 0)));
   notesRo.observe(panel.el);
+  cleanups.push(() => {
+    notesRo.disconnect();
+    panel.dispose();
+  });
   const updateRail = () => {
     const narrow = window.innerWidth < 1060 || (panel.open && window.innerWidth < 1400);
     appEl.classList.toggle('rail', narrow);
     if (!narrow) appEl.classList.remove('rail-open');
   };
-  window.addEventListener('resize', updateRail);
-  document.addEventListener('mousedown', (e) => {
+  const onRailClick = (e: MouseEvent) => {
     if (appEl.classList.contains('rail-open') && !sidebar.contains(e.target as Node)) appEl.classList.remove('rail-open');
+  };
+  window.addEventListener('resize', updateRail);
+  document.addEventListener('mousedown', onRailClick);
+  cleanups.push(() => {
+    window.removeEventListener('resize', updateRail);
+    document.removeEventListener('mousedown', onRailClick);
   });
   panel.onToggle(() => {
     updateRail();
@@ -3152,7 +3188,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     if (panel.open) send({ type: 'memory' });
   });
 
-  window.setInterval(() => {
+  addInterval(() => {
     const running = Array.from(tasks.values()).filter((t) => t.state === 'running');
     if (!running.length || !panel.open) return;
     if (panel.tab === 'tasks') panel.render();
@@ -3265,7 +3301,10 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     const cur = pickedModel();
     if (usable(cur)) return cur;
     const all = ctx.plan.models.filter(usable);
-    return all.find((x) => /qwen/i.test(x.id)) ?? all[0] ?? null;
+    const local = all.find((x) => /qwen/i.test(x.id)) ?? all[0] ?? null;
+    if (local) return local;
+    if (extCfg?.enabled && kind !== 'video') return { id: `external:${extCfg.model}`, name: extCfg.model, tools: true } as ModelRec;
+    return null;
   }
 
   function runJob(j: Job): boolean {
@@ -3344,7 +3383,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
 
   let lastBusy = Date.now();
   let primedFor = '';
-  window.setInterval(() => {
+  addInterval(() => {
     if (active || loading || closing) {
       lastBusy = Date.now();
       return;
@@ -3366,7 +3405,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     }
     if (sideMode === 'jobs') renderJobList();
   }
-  window.setInterval(tickJobs, 15_000);
+  addInterval(tickJobs, 15_000);
 
   function paceOf(id: string): Pace {
     const p = store.load<Record<string, Pace>>('pace', {})[id];
@@ -3396,7 +3435,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     active.fold.next = next;
     send({ type: 'cancel', id: active.id });
   }
-  window.setInterval(() => {
+  addInterval(() => {
     if (active?.kind === 'compact' && !loading && performance.now() - active.sentAt > (active.fold?.ms ?? 90_000)) hurry('notes');
   }, 1000);
 
@@ -3416,7 +3455,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     const id = newId('k');
     const msg: Msg = { role: 'assistant', text: '' };
     active = { id, msg, body: h('div', null), sentAt: performance.now(), firstAt: null, tokens: 0, thinkAt: null, kind: 'compact', fold: { upTo, keep, ask, rate, tries, opts, then, most: plan.most, ms: plan.ms }, turn: 0, chat };
-    if (loadedId !== m.id) loading = true;
+    if (!extCfg?.enabled && loadedId !== m.id) loading = true;
     setBusy(true);
     renderAll();
     const q = requestFor(chat, m, id, [...(whole ? list : digest(list, plan.notes)), { role: 'user', content: COMPACT_ASK }], opts);
@@ -3570,6 +3609,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
   }
 
   let closing: { id: string; chat?: Chat; msg: Msg; turn: number } | null = null;
+  let closingTimer: number | undefined;
   let waiting: { id?: string; go: () => void }[] = [];
 
   function whenFree(go: () => void, id?: string) {
@@ -3578,6 +3618,8 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
   }
 
   function released() {
+    window.clearTimeout(closingTimer);
+    closingTimer = undefined;
     closing = null;
     const list = waiting;
     waiting = [];
@@ -3592,7 +3634,13 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     else send({ type: 'cancel', id });
     loading = false;
     handleMsg({ type: 'done', id, cancelled: true });
-    if (!held) closing = { id, chat, msg, turn };
+    if (!held && !active) {
+      closing = { id, chat, msg, turn };
+      window.clearTimeout(closingTimer);
+      closingTimer = window.setTimeout(() => {
+        if (closing?.id === id) released();
+      }, 5_000);
+    }
   }
 
   function addText(msg: Msg, turn: number, text: string) {
@@ -3664,7 +3712,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     waitFill.style.width = reading ? `${Math.max(2, (100 * done) / size).toFixed(1)}%` : '';
     waitText.textContent = took < WAIT_MS ? what : `${what} · ${Math.round(took / 1000)} s`;
   }
-  window.setInterval(drawWait, 250);
+  addInterval(drawWait, 250);
   const FRAME_MS = 50;
   let renderCost = 0;
   let renderAt = 0;
@@ -3803,7 +3851,9 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
       renderNav();
       renderControls();
       if (!tbMenu.classList.contains('hidden')) renderTbMenu();
-      if (view === 'models') renderModels();
+      const ae = document.activeElement;
+      const typingInModels = !!ae && modelsView.contains(ae) && (ae.tagName === 'INPUT' || ae.tagName === 'TEXTAREA' || ae.tagName === 'SELECT');
+      if (view === 'models' && !typingInModels) renderModels();
       return;
     }
     if (m.type === 'update_progress') {
@@ -3925,6 +3975,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
       } else if (m.type === 'done') {
         const { chat, fold, msg } = active;
         active = null;
+        loading = false;
         setBusy(false);
         const text = msg.text.trim();
         if (m.cancelled && fold!.next) compactFailed(chat!, fold!);
@@ -3982,6 +4033,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     } else if (m.type === 'done') {
       fixUntil = 0;
       pausing(false);
+      loading = false;
       if (active.msg.reasoning && active.msg.thinkMs === undefined && active.thinkAt !== null) active.msg.thinkMs = now - active.thinkAt;
       active.msg.stats = m.stats;
       active.msg.cancelled = !!m.cancelled;
@@ -4008,8 +4060,8 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
       renderAll();
     }
   }
-  on(handleMsg);
-  window.setInterval(() => {
+  cleanups.push(on(handleMsg));
+  addInterval(() => {
     if (active?.kind === 'chat' && active.tokens) persist();
   }, 10_000);
 
@@ -4050,7 +4102,21 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     .catch(() => {});
   send({ type: 'hello' });
   send({ type: 'memory' });
-  window.setInterval(() => {
+  addInterval(() => {
     if (view === 'models' || (panel.open && panel.tab === 'context')) send({ type: 'memory' });
   }, 4000);
+  return () => {
+    window.clearTimeout(closingTimer);
+    window.clearTimeout(pendingTimer);
+    window.clearTimeout(warmStale);
+    closePicker();
+    tbCleanup?.();
+    tbCleanup = null;
+    for (const fn of cleanups) {
+      try {
+        fn();
+      } catch {
+      }
+    }
+  };
 }

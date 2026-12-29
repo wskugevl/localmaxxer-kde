@@ -191,17 +191,24 @@ export function createSkills(deps: SkillDeps) {
       };
       const added: Skill[] = [];
       const errors: string[] = [];
-      for (let i = 0; i < paths.length; i++) {
-        const file = paths[i].split(/[\\/]/).pop() ?? paths[i];
-        name.textContent = paths.length > 1 ? `${file} (${i + 1} of ${paths.length})` : file;
-        at((i + 0.3) / paths.length, 'Reading the file…');
-        const [r] = await Promise.all([window.lmx.skillImport(paths[i]), pause(280)]);
-        at((i + 0.8) / paths.length, 'Saving it to your skills…');
-        await pause(220);
-        if (r?.skill) added.push(r.skill);
-        else errors.push(`${file}: ${r?.error ?? 'could not be imported.'}`);
+      try {
+        for (let i = 0; i < paths.length; i++) {
+          const file = paths[i].split(/[\\/]/).pop() ?? paths[i];
+          name.textContent = paths.length > 1 ? `${file} (${i + 1} of ${paths.length})` : file;
+          at((i + 0.3) / paths.length, 'Reading the file…');
+          try {
+            const [r] = await Promise.all([window.lmx.skillImport(paths[i]), pause(280)]);
+            at((i + 0.8) / paths.length, 'Saving it to your skills…');
+            await pause(220);
+            if (r?.skill) added.push(r.skill);
+            else errors.push(`${file}: ${r?.error ?? 'could not be imported.'}`);
+          } catch (err) {
+            errors.push(`${file}: ${err instanceof Error ? err.message : 'could not be imported.'}`);
+          }
+        }
+      } finally {
+        busy = false;
       }
-      busy = false;
       if (!added.length) {
         start();
         fail.textContent = errors.join(' ');

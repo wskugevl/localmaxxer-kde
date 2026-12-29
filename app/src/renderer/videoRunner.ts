@@ -100,12 +100,29 @@ function evaluate(script: string, W: number, H: number, fps: number, duration: n
 
 const even = (n: number): number => Math.max(2, Math.round(n / 2) * 2);
 
+/** Copy only the view's bytes: WebCodecs may hand out a view on a larger shared buffer. */
+const copyDesc = (d: AllowSharedBufferSource): Uint8Array =>
+  ArrayBuffer.isView(d)
+    ? new Uint8Array(new Uint8Array(d.buffer, d.byteOffset, d.byteLength))
+    : new Uint8Array(d.slice(0));
+
+const closeEnc = (enc: VideoEncoder | AudioEncoder): void => {
+  try {
+    if (enc.state !== 'closed') enc.close();
+  } catch {
+  }
+};
+
 async function loadImage(data: ArrayBuffer, type: string): Promise<HTMLImageElement> {
   const url = URL.createObjectURL(new Blob([data], { type }));
-  const img = new Image();
-  img.src = url;
-  await img.decode();
-  return img;
+  try {
+    const img = new Image();
+    img.src = url;
+    await img.decode();
+    return img;
+  } finally {
+    URL.revokeObjectURL(url);
+  }
 }
 
 async function waitDequeue(enc: VideoEncoder | AudioEncoder, max: number): Promise<void> {
@@ -227,7 +244,7 @@ async function encodePcm(L: Float32Array, R: Float32Array): Promise<{ track: Aud
   const enc = new AudioEncoder({
     output: (chunk, meta) => {
       const d = meta?.decoderConfig?.description;
-      if (d && !desc) desc = new Uint8Array(d instanceof ArrayBuffer ? d : (d as ArrayBufferView).buffer.slice(0));
+      if (d && !desc) desc = copyDesc(d);
       const data = new Uint8Array(chunk.byteLength);
       chunk.copyTo(data);
       const frames = chunk.duration ? Math.max(1, Math.round((chunk.duration * rate) / 1e6)) : frameLen;
@@ -248,8 +265,13 @@ async function encodePcm(L: Float32Array, R: Float32Array): Promise<{ track: Aud
     ad.close();
     await waitDequeue(enc, 32);
   }
-  await enc.flush();
-  enc.close();
+  try {
+    await enc.flush();
+  } catch (e) {
+    err = err ?? e;
+  } finally {
+    closeEnc(enc);
+  }
   if (err) return { track: null, warning: `The audio could not be encoded: ${message(err)}` };
   const config: Uint8Array = desc ?? (pick.codec === 'aac' ? new Uint8Array([0x11, 0x90]) : new Uint8Array(0));
   return { track: { codec: pick.codec, rate, channels: 2, bitrate: Number(pick.config.bitrate ?? 128000), config, samples, preSkip: pick.codec === 'opus' ? 312 : 0 } };
@@ -388,7 +410,7 @@ async function runRaw(job: Job): Promise<RunResult> {
   const enc = new VideoEncoder({
     output: (chunk, meta) => {
       const d = meta?.decoderConfig?.description;
-      if (d && !avcC) avcC = new Uint8Array(d instanceof ArrayBuffer ? d : (d as ArrayBufferView).buffer.slice(0));
+      if (d && !avcC) avcC = copyDesc(d);
       const data = new Uint8Array(chunk.byteLength);
       chunk.copyTo(data);
       samples.push({ data, key: chunk.type === 'key', ts: chunk.timestamp });
@@ -404,32 +426,42 @@ async function runRaw(job: Job): Promise<RunResult> {
   tc.width = tw;
   tc.height = th;
   const thumbAt = Math.floor(total * 0.4);
-  for (let i = 0; i < total; i++) {
-    if (err) break;
-    const got = await window.lmxv.frame(i);
-    if ('error' in got) {
-      enc.close();
-      return { ok: false, error: `Frame ${i} could not be read: ${got.error}` };
+  const dst = img.data;
+  for (let q = 3; q < dst.length; q += 4) dst[q] = 255;
+  // W/H are rounded to even values and may differ from the source size: copy row by row with the source stride.
+  const rowW = Math.min(W, r.width);
+  const rows = Math.min(H, r.height);
+  try {
+    for (let i = 0; i < total; i++) {
+      if (err) break;
+      const got = await window.lmxv.frame(i);
+      if ('error' in got) return { ok: false, error: `Frame ${i} could not be read: ${got.error}` };
+      const src = new Uint8Array(got.data);
+      for (let y = 0; y < rows; y++) {
+        let p = y * r.width * 3;
+        let q = y * W * 4;
+        const end = Math.min(src.length, p + rowW * 3);
+        for (; p + 2 < end; p += 3, q += 4) {
+          dst[q] = src[p];
+          dst[q + 1] = src[p + 1];
+          dst[q + 2] = src[p + 2];
+        }
+      }
+      ctx.putImageData(img, 0, 0);
+      if (i === thumbAt) (tc.getContext('2d') as CanvasRenderingContext2D).drawImage(canvas, 0, 0, tw, th);
+      const frame = new VideoFrame(canvas, { timestamp: Math.round((i * 1e6) / fps), duration: Math.round(1e6 / fps) });
+      enc.encode(frame, { keyFrame: i % (fps * 2) === 0 });
+      frame.close();
+      await waitDequeue(enc, 6);
+      if (i % 6 === 0) window.lmxv.progress(i / total);
     }
-    const src = new Uint8Array(got.data);
-    const dst = img.data;
-    for (let p = 0, q = 0; p < src.length; p += 3, q += 4) {
-      dst[q] = src[p];
-      dst[q + 1] = src[p + 1];
-      dst[q + 2] = src[p + 2];
-      dst[q + 3] = 255;
-    }
-    ctx.putImageData(img, 0, 0);
-    if (i === thumbAt) (tc.getContext('2d') as CanvasRenderingContext2D).drawImage(canvas, 0, 0, tw, th);
-    const frame = new VideoFrame(canvas, { timestamp: Math.round((i * 1e6) / fps), duration: Math.round(1e6 / fps) });
-    enc.encode(frame, { keyFrame: i % (fps * 2) === 0 });
-    frame.close();
-    await waitDequeue(enc, 6);
-    if (i % 6 === 0) window.lmxv.progress(i / total);
+    if (err) return { ok: false, error: `The video encoder failed: ${message(err)}` };
+    await enc.flush();
+  } catch (e) {
+    return { ok: false, error: `The video encoder failed: ${message(err ?? e)}` };
+  } finally {
+    closeEnc(enc);
   }
-  if (err) return { ok: false, error: `The video encoder failed: ${message(err)}` };
-  await enc.flush();
-  enc.close();
   if (err) return { ok: false, error: `The video encoder failed: ${message(err)}` };
   if (pick.codec === 'avc' && !avcC) return { ok: false, error: 'The H.264 encoder did not return its configuration.' };
   const track: VideoTrack = { codec: pick.codec, w: W, h: H, fps, config: pick.codec === 'avc' ? (avcC as unknown as Uint8Array) : vp9Config(), samples };
@@ -528,7 +560,7 @@ async function run(job: Job): Promise<RunResult> {
   const enc = new VideoEncoder({
     output: (chunk, meta) => {
       const d = meta?.decoderConfig?.description;
-      if (d && !avcC) avcC = new Uint8Array(d instanceof ArrayBuffer ? d : (d as ArrayBufferView).buffer.slice(0));
+      if (d && !avcC) avcC = copyDesc(d);
       const data = new Uint8Array(chunk.byteLength);
       chunk.copyTo(data);
       samples.push({ data, key: chunk.type === 'key', ts: chunk.timestamp });
@@ -544,38 +576,42 @@ async function run(job: Job): Promise<RunResult> {
   const hi = new Float32Array(256);
   const layout = new LayoutCheck(W, H);
   takeNotes();
-  for (let i = 0; i < total; i++) {
-    if (err) break;
-    const t = i / fps;
-    try {
-      if (sampleAt.has(i)) layout.frame(t, () => paint(t));
-      else paint(t);
-    } catch (e) {
-      layout.stop();
-      enc.close();
-      return { ok: false, error: `draw() failed at ${t.toFixed(2)} s: ${message(e)}${where(e)}. Fix it and render again.` };
-    }
-    if (sampleAt.has(i)) {
-      sigs.add(signature(canvas, probe));
-      const d = probe.getImageData(0, 0, 16, 16).data;
-      for (let c = 0; c < 256; c++) {
-        const l = 0.3 * d[c * 4] + 0.6 * d[c * 4 + 1] + 0.1 * d[c * 4 + 2];
-        lo[c] = Math.min(lo[c], l);
-        hi[c] = Math.max(hi[c], l);
+  try {
+    for (let i = 0; i < total; i++) {
+      if (err) break;
+      const t = i / fps;
+      try {
+        if (sampleAt.has(i)) layout.frame(t, () => paint(t));
+        else paint(t);
+      } catch (e) {
+        return { ok: false, error: `draw() failed at ${t.toFixed(2)} s: ${message(e)}${where(e)}. Fix it and render again.` };
       }
+      if (sampleAt.has(i)) {
+        sigs.add(signature(canvas, probe));
+        const d = probe.getImageData(0, 0, 16, 16).data;
+        for (let c = 0; c < 256; c++) {
+          const l = 0.3 * d[c * 4] + 0.6 * d[c * 4 + 1] + 0.1 * d[c * 4 + 2];
+          lo[c] = Math.min(lo[c], l);
+          hi[c] = Math.max(hi[c], l);
+        }
+      }
+      const frame = new VideoFrame(canvas, { timestamp: Math.round((i * 1e6) / fps), duration: Math.round(1e6 / fps) });
+      enc.encode(frame, { keyFrame: i % (fps * 2) === 0 });
+      frame.close();
+      await waitDequeue(enc, 6);
+      if (i % 10 === 0) window.lmxv.progress(i / total);
     }
-    const frame = new VideoFrame(canvas, { timestamp: Math.round((i * 1e6) / fps), duration: Math.round(1e6 / fps) });
-    enc.encode(frame, { keyFrame: i % (fps * 2) === 0 });
-    frame.close();
-    await waitDequeue(enc, 6);
-    if (i % 10 === 0) window.lmxv.progress(i / total);
+    if (err) return { ok: false, error: `The video encoder failed: ${message(err)}` };
+    await enc.flush();
+  } catch (e) {
+    return { ok: false, error: `The video encoder failed: ${message(err ?? e)}` };
+  } finally {
+    // Always restore the monkey-patched fillText and release the encoder, whatever happened.
+    layout.stop();
+    closeEnc(enc);
   }
   if (err) return { ok: false, error: `The video encoder failed: ${message(err)}` };
-  await enc.flush();
-  enc.close();
-  if (err) return { ok: false, error: `The video encoder failed: ${message(err)}` };
   if (pick.codec === 'avc' && !avcC) return { ok: false, error: 'The H.264 encoder did not return its configuration.' };
-  layout.stop();
   warnings.push(...layout.report());
   warnings.push(...takeNotes());
   if (sigs.size <= 1 && total > fps) warnings.push('The frames sampled across the video all look the same. Check that draw() animates with t.');
