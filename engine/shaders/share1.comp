@@ -1,5 +1,8 @@
 #version 460
 #extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_control_flow_attributes : require
 
 layout(local_size_x = 64) in;
 
@@ -16,7 +19,12 @@ layout(push_constant) uniform P {
 const uint NONE = 0xFFFFFFFFu;
 
 shared uint ex[64];
-shared uint first[64];
+shared uint cnt[64];
+shared uint item_of[64];
+shared uint at_of[64];
+shared uint sg_item[4];
+shared uint sg_at[4];
+shared uint s_total;
 
 void main() {
     uint i = gl_LocalInvocationID.x;
@@ -25,42 +33,65 @@ void main() {
     bool live = t < p.n_tok && k < p.tab.v[t * p.stride];
     uint tb = t * p.stride + 8u + k * 8u;
     ex[i] = live ? p.tab.v[tb + 6u] : NONE;
+    cnt[i] = 0u;
     barrier();
     uint f = i;
+    uint mine = 0u;
     if (live) {
+        uint e = ex[i];
+        bool seen = false;
         for (uint j = 0u; j < i; j++) {
-            if (ex[j] == ex[i]) {
-                f = j;
-                break;
+            if (ex[j] == e) {
+                if (!seen) {
+                    f = j;
+                    seen = true;
+                }
+                mine++;
             }
         }
+        atomicAdd(cnt[f], 1u);
     }
-    first[i] = live ? f : NONE;
     barrier();
-    uint item = 0u;
-    uint at = 0u;
-    uint many = 0u;
-    uint mine = 0u;
-    uint total = 0u;
-    for (uint j = 0u; j < 64u; j++) {
-        uint fj = first[j];
-        if (fj == NONE) continue;
-        if (fj == j) total++;
-        if (!live) continue;
-        if (fj == j && j < f) item++;
-        if (fj < f) at++;
-        if (fj == f) {
-            if (j < i) mine++;
-            many++;
-        }
+    uint is_head = (live && f == i) ? 1u : 0u;
+    uint c = is_head != 0u ? cnt[i] : 0u;
+    uint li = subgroupExclusiveAdd(is_head);
+    uint la = subgroupExclusiveAdd(c);
+    uint si = subgroupAdd(is_head);
+    uint sa = subgroupAdd(c);
+    if (subgroupElect()) {
+        sg_item[gl_SubgroupID] = si;
+        sg_at[gl_SubgroupID] = sa;
     }
-    p.o.v[640u + i] = live ? at + mine : NONE;
-    if (i >= total) p.o.v[i * 8u + 7u] = 0u;
-    if (!live) return;
+    barrier();
+    uint pi = 0u;
+    uint pa = 0u;
+    uint total = 0u;
+    for (uint s = 0u; s < gl_NumSubgroups; s++) {
+        if (s < gl_SubgroupID) {
+            pi += sg_item[s];
+            pa += sg_at[s];
+        }
+        total += sg_item[s];
+    }
+    if (is_head != 0u) {
+        item_of[i] = pi + li;
+        at_of[i] = pa + la;
+    }
+    if (i == 0u) s_total = total;
+    barrier();
+    if (i >= s_total) p.o.v[i * 8u + 7u] = 0u;
+    if (!live) {
+        p.o.v[640u + i] = NONE;
+        return;
+    }
+    uint item = item_of[f];
+    uint at = at_of[f];
+    uint many = cnt[f];
+    p.o.v[640u + i] = at + mine;
     p.o.v[512u + at + mine] = t;
     p.o.v[576u + at + mine] = p.tab.v[tb + 7u];
     if (f != i) return;
-    for (uint q = 0u; q < 6u; q++) p.o.v[item * 8u + q] = p.tab.v[tb + q];
+    [[unroll]] for (uint q = 0u; q < 6u; q++) p.o.v[item * 8u + q] = p.tab.v[tb + q];
     p.o.v[item * 8u + 6u] = at;
     p.o.v[item * 8u + 7u] = many | (ex[i] << 16);
 }

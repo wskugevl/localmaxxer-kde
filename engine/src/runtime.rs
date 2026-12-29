@@ -77,13 +77,6 @@ impl Drop for Warming {
     }
 }
 
-pub fn start_ram_warm(e: &Engine) {
-    let mut gpu = e.gpu.lock().unwrap_or_else(|p| p.into_inner());
-    if let Some(st) = gpu.as_mut() {
-        st.model.start_warm_reported();
-    }
-}
-
 struct WarmBar;
 
 impl Drop for WarmBar {
@@ -158,6 +151,7 @@ pub fn warm(engine: std::sync::Weak<Engine>) {
         let filled = st.model.warm_step(24).unwrap_or(0);
         total += filled;
         if filled == 0 {
+            st.model.start_warm_reported();
             ipc::log("info", format!("gpu cache filled with {total} experts in {:.1}s", t0.elapsed().as_secs_f64()));
             return;
         }

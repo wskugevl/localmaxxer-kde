@@ -381,6 +381,11 @@ pub fn vulkan_get_instance_proc_addr() -> Option<*mut c_void> {
 const DIRECT_PAGE: usize = 4096;
 const DIRECT: i32 = 0x4000;
 
+pub fn open_direct_only(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new().read(true).custom_flags(DIRECT).open(path)
+}
+
 pub fn open_raw(path: &std::path::Path) -> std::io::Result<std::fs::File> {
     use std::os::unix::fs::OpenOptionsExt;
     std::fs::OpenOptions::new().read(true).custom_flags(DIRECT).open(path).or_else(|_| std::fs::File::open(path))

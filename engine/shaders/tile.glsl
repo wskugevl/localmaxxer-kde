@@ -40,6 +40,8 @@ float q4k_sub(U32 w, uint row, uint cols, uint j, F32 x, uint xoff) {
 }
 
 void dec8_q4k(U32 w, uint cols, uint row, uint k0, uint part, out float v[8]);
+void kq8(uint kind, U32 w, uint row, uint cols, uint j, uint part, out float sc, out float mn, out uint q0, out uint q1, out uint hb0, out uint hb1);
+float kq_unpack(uint kind, uint q, uint e);
 
 void dec8(U32 w, F32 sc, uint kind, uint cols, uint row, uint k0, uint part, out float v[8]) {
 #ifdef DS
@@ -89,6 +91,18 @@ void dec8(U32 w, F32 sc, uint kind, uint cols, uint row, uint k0, uint part, out
             uint o = qo + e;
             uint by = (w.v[o >> 2] >> (8u * (o & 3u))) & 0xFFu;
             v[e] = (float((by >> sh) & 15u) - 8.0) * d;
+        }
+    } else if (kind == 10u || kind == 11u) {
+        float sc;
+        float mn;
+        uint q0;
+        uint q1;
+        uint h0;
+        uint h1;
+        kq8(kind, w, row, cols, k0 >> 5, part, sc, mn, q0, q1, h0, h1);
+        for (uint e = 0u; e < 4u; e++) {
+            v[e] = sc * kq_unpack(kind, q0, e) - mn;
+            v[e + 4u] = sc * kq_unpack(kind, q1, e) - mn;
         }
     } else {
         dec8_q4k(w, cols, row, k0, part, v);

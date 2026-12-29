@@ -107,7 +107,7 @@ fn cstr(r: Result<&CStr, std::ffi::FromBytesUntilNulError>) -> String {
 }
 
 pub struct Vk {
-    _entry: ash::Entry,
+    pub entry: ash::Entry,
     pub instance: ash::Instance,
     pub api: u32,
 }
@@ -136,7 +136,7 @@ impl Vk {
             .api_version(api);
         let ci = vk::InstanceCreateInfo::default().application_info(&app);
         let instance = unsafe { entry.create_instance(&ci, None) }.map_err(|e| format!("vkCreateInstance failed: {e}"))?;
-        Ok(Vk { _entry: entry, instance, api })
+        Ok(Vk { entry, instance, api })
     }
 
     pub fn devices(&self) -> Vec<vk::PhysicalDevice> {

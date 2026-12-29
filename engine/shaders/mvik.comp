@@ -1,0 +1,234 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_control_flow_attributes : require
+
+layout(local_size_x = 256) in;
+
+layout(constant_id = 0) const uint KTYPE = 4u;
+layout(constant_id = 1) const uint LPR = 64u;
+layout(constant_id = 2) const uint NT = 8u;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32 { uint v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer U4 { uvec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float v[]; };
+
+layout(push_constant) uniform P {
+    U32 w;
+    U32 xq;
+    F32 xd;
+    F32 xs;
+    F32 y;
+    uint cols;
+    uint rows;
+    uint n_tok;
+    uint y_stride;
+} p;
+
+const uint RPS = 256u / LPR;
+const uint CL = LPR < 32u ? LPR : 32u;
+const uint CPR = LPR / CL;
+
+shared float red[64];
+
+uint scb4(uvec4 h, uint b) {
+    uint wv = b < 4u ? h.y : (b < 8u ? h.z : h.w);
+    return (wv >> (8u * (b & 3u))) & 0xFFu;
+}
+
+uint rw4_u32(U32 w, uint bo) {
+    uint wi = bo >> 2;
+    uint sh = (bo & 3u) * 8u;
+    uint a = w.v[wi];
+    return sh == 0u ? a : (a >> sh) | (w.v[wi + 1u] << (32u - sh));
+}
+
+float half_at_u32(U32 w, uint bo) {
+    uint a = w.v[bo >> 2];
+    return unpackHalf2x16((bo & 2u) != 0u ? (a >> 16) : (a & 0xFFFFu)).x;
+}
+
+uint wwin(uint a, uint b, uint sh) {
+    return sh == 0u ? a : (a >> sh) | (b << (32u - sh));
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint lane = tid % LPR;
+    uint rj = tid / LPR;
+    uint nb = p.cols / 32u;
+    uint nt = min(p.n_tok, NT);
+    uint xw[NT][8];
+    float xd[NT];
+    float xs[NT];
+    [[unroll]] for (uint t = 0u; t < NT; t++) {
+        bool ok = t < nt;
+        uint qb = t * (p.cols / 4u) + lane * 8u;
+        [[unroll]] for (uint k = 0u; k < 8u; k++) xw[t][k] = ok ? p.xq.v[qb + k] : 0u;
+        xd[t] = ok ? p.xd.v[t * nb + lane] : 0.0;
+        xs[t] = (ok && KTYPE != 6u) ? p.xs.v[t * nb + lane] : 0.0;
+    }
+    uint sb = lane >> 3;
+    uint s = lane & 7u;
+    U4 w4 = U4(p.w);
+    uint steps = (p.rows + RPS - 1u) / RPS;
+    for (uint st = gl_WorkGroupID.x; st < steps; st += gl_NumWorkGroups.x) {
+        uint row = st * RPS + rj;
+        float acc[NT];
+        if (row < p.rows) {
+            if (KTYPE == 4u) {
+                uint base = row * ((p.cols >> 8) * 36u) + sb * 36u;
+                uvec4 h = w4.v[base >> 2];
+                vec2 dm = unpackHalf2x16(h.x);
+                uint scv;
+                uint mn;
+                if (s < 4u) {
+                    scv = scb4(h, s) & 63u;
+                    mn = scb4(h, s + 4u) & 63u;
+                } else {
+                    scv = (scb4(h, s + 4u) & 0xFu) | ((scb4(h, s - 4u) >> 6u) << 4u);
+                    mn = (scb4(h, s + 4u) >> 4u) | ((scb4(h, s) >> 6u) << 4u);
+                }
+                float d_sc = dm.x * float(scv);
+                float d_mn = dm.y * float(mn);
+                uint qi = (base + 4u + 8u * (s >> 1)) >> 2;
+                uvec4 q0 = w4.v[qi];
+                uvec4 q1 = w4.v[qi + 1u];
+                uint sh = 4u * (s & 1u);
+                uint q[8] = uint[8](
+                    (q0.x >> sh) & 0x0F0F0F0Fu,
+                    (q0.y >> sh) & 0x0F0F0F0Fu,
+                    (q0.z >> sh) & 0x0F0F0F0Fu,
+                    (q0.w >> sh) & 0x0F0F0F0Fu,
+                    (q1.x >> sh) & 0x0F0F0F0Fu,
+                    (q1.y >> sh) & 0x0F0F0F0Fu,
+                    (q1.z >> sh) & 0x0F0F0F0Fu,
+                    (q1.w >> sh) & 0x0F0F0F0Fu
+                );
+                [[unroll]] for (uint t = 0u; t < NT; t++) {
+                    int dp = dotPacked4x8EXT(int(q[0]), int(xw[t][0]))
+                           + dotPacked4x8EXT(int(q[1]), int(xw[t][1]))
+                           + dotPacked4x8EXT(int(q[2]), int(xw[t][2]))
+                           + dotPacked4x8EXT(int(q[3]), int(xw[t][3]))
+                           + dotPacked4x8EXT(int(q[4]), int(xw[t][4]))
+                           + dotPacked4x8EXT(int(q[5]), int(xw[t][5]))
+                           + dotPacked4x8EXT(int(q[6]), int(xw[t][6]))
+                           + dotPacked4x8EXT(int(q[7]), int(xw[t][7]));
+                    acc[t] = float(dp) * (d_sc * xd[t]) - d_mn * xs[t];
+                }
+            } else if (KTYPE == 5u) {
+                uint base = row * ((p.cols >> 8) * 44u) + sb * 44u;
+                uvec4 h = w4.v[base >> 2];
+                vec2 dm = unpackHalf2x16(h.x);
+                uint scv;
+                uint mn;
+                if (s < 4u) {
+                    scv = scb4(h, s) & 63u;
+                    mn = scb4(h, s + 4u) & 63u;
+                } else {
+                    scv = (scb4(h, s + 4u) & 0xFu) | ((scb4(h, s - 4u) >> 6u) << 4u);
+                    mn = (scb4(h, s + 4u) >> 4u) | ((scb4(h, s) >> 6u) << 4u);
+                }
+                float d_sc = dm.x * float(scv);
+                float d_mn = dm.y * float(mn);
+                uint hi = (base + 4u) >> 2;
+                uvec4 hb0 = w4.v[hi];
+                uvec4 hb1 = w4.v[hi + 1u];
+                uint qi = (base + 12u + 8u * (s >> 1)) >> 2;
+                uvec4 q0 = w4.v[qi];
+                uvec4 q1 = w4.v[qi + 1u];
+                uint sh = 4u * (s & 1u);
+                uint q[8] = uint[8](
+                    ((q0.x >> sh) & 0x0F0F0F0Fu) | (((hb0.x >> s) & 0x01010101u) << 4u),
+                    ((q0.y >> sh) & 0x0F0F0F0Fu) | (((hb0.y >> s) & 0x01010101u) << 4u),
+                    ((q0.z >> sh) & 0x0F0F0F0Fu) | (((hb0.z >> s) & 0x01010101u) << 4u),
+                    ((q0.w >> sh) & 0x0F0F0F0Fu) | (((hb0.w >> s) & 0x01010101u) << 4u),
+                    ((q1.x >> sh) & 0x0F0F0F0Fu) | (((hb1.x >> s) & 0x01010101u) << 4u),
+                    ((q1.y >> sh) & 0x0F0F0F0Fu) | (((hb1.y >> s) & 0x01010101u) << 4u),
+                    ((q1.z >> sh) & 0x0F0F0F0Fu) | (((hb1.z >> s) & 0x01010101u) << 4u),
+                    ((q1.w >> sh) & 0x0F0F0F0Fu) | (((hb1.w >> s) & 0x01010101u) << 4u)
+                );
+                [[unroll]] for (uint t = 0u; t < NT; t++) {
+                    int dp = dotPacked4x8EXT(int(q[0]), int(xw[t][0]))
+                           + dotPacked4x8EXT(int(q[1]), int(xw[t][1]))
+                           + dotPacked4x8EXT(int(q[2]), int(xw[t][2]))
+                           + dotPacked4x8EXT(int(q[3]), int(xw[t][3]))
+                           + dotPacked4x8EXT(int(q[4]), int(xw[t][4]))
+                           + dotPacked4x8EXT(int(q[5]), int(xw[t][5]))
+                           + dotPacked4x8EXT(int(q[6]), int(xw[t][6]))
+                           + dotPacked4x8EXT(int(q[7]), int(xw[t][7]));
+                    acc[t] = float(dp) * (d_sc * xd[t]) - d_mn * xs[t];
+                }
+            } else {
+                uint hs = s >> 2;
+                uint qd = s & 3u;
+                uint blk = row * ((p.cols >> 8) * 210u) + sb * 210u;
+                uint sh = (blk & 3u) * 8u;
+                uint la = (blk + 64u * hs + (qd & 1u) * 32u) >> 2;
+                uint ha = (blk + 128u + 32u * hs) >> 2;
+                uint ql[9];
+                uint qh[9];
+                [[unroll]] for (uint k = 0u; k < 8u; k++) {
+                    ql[k] = p.w.v[la + k];
+                    qh[k] = p.w.v[ha + k];
+                }
+                ql[8] = sh != 0u ? p.w.v[la + 8u] : 0u;
+                qh[8] = sh != 0u ? p.w.v[ha + 8u] : 0u;
+                uint nsh = qd >= 2u ? 4u : 0u;
+                uint hsh = 2u * qd;
+                uint sw = rw4_u32(p.w, blk + 192u + 8u * hs + 2u * qd);
+                float sc0 = float(int(sw << 24) >> 24);
+                float sc1 = float(int(sw << 16) >> 24);
+                float d = half_at_u32(p.w, blk + 208u);
+                uint q[8];
+                [[unroll]] for (uint k = 0u; k < 8u; k++) {
+                    uint u6 = ((wwin(ql[k], ql[k + 1u], sh) >> nsh) & 0x0F0F0F0Fu) | (((wwin(qh[k], qh[k + 1u], sh) >> hsh) & 0x03030303u) << 4u);
+                    uint neg = (~u6) & 0x20202020u;
+                    q[k] = (u6 & 0x1F1F1F1Fu) | neg | (neg << 1u) | (neg << 2u);
+                }
+                [[unroll]] for (uint t = 0u; t < NT; t++) {
+                    int dp0 = dotPacked4x8EXT(int(q[0]), int(xw[t][0]))
+                            + dotPacked4x8EXT(int(q[1]), int(xw[t][1]))
+                            + dotPacked4x8EXT(int(q[2]), int(xw[t][2]))
+                            + dotPacked4x8EXT(int(q[3]), int(xw[t][3]));
+                    int dp1 = dotPacked4x8EXT(int(q[4]), int(xw[t][4]))
+                            + dotPacked4x8EXT(int(q[5]), int(xw[t][5]))
+                            + dotPacked4x8EXT(int(q[6]), int(xw[t][6]))
+                            + dotPacked4x8EXT(int(q[7]), int(xw[t][7]));
+                    acc[t] = (d * xd[t]) * (sc0 * float(dp0) + sc1 * float(dp1));
+                }
+            }
+        } else {
+            [[unroll]] for (uint t = 0u; t < NT; t++) acc[t] = 0.0;
+        }
+        [[unroll]] for (uint t = 0u; t < NT; t++) {
+            if (LPR == 8u) acc[t] = subgroupClusteredAdd(acc[t], 8u);
+            else if (LPR == 16u) acc[t] = subgroupClusteredAdd(acc[t], 16u);
+            else acc[t] = subgroupClusteredAdd(acc[t], 32u);
+        }
+        if (CPR == 1u) {
+            if (lane == 0u && row < p.rows) {
+                [[unroll]] for (uint t = 0u; t < NT; t++) {
+                    if (t < nt) p.y.v[t * p.y_stride + row] = acc[t];
+                }
+            }
+        } else {
+            barrier();
+            if ((tid % CL) == 0u) {
+                [[unroll]] for (uint t = 0u; t < NT; t++) red[(tid / CL) * NT + t] = acc[t];
+            }
+            barrier();
+            if (tid < RPS * NT) {
+                uint r2 = tid / NT;
+                uint t = tid - r2 * NT;
+                uint orow = st * RPS + r2;
+                float sum = 0.0;
+                for (uint c = 0u; c < CPR; c++) sum += red[(r2 * CPR + c) * NT + t];
+                if (orow < p.rows && t < nt) p.y.v[t * p.y_stride + orow] = sum;
+            }
+        }
+    }
+}

@@ -115,9 +115,118 @@ pub struct Config {
     pub embed_scale: f32,
 }
 
+const PLE_SHARDS: usize = 64;
+const PLE_PAGE: u64 = 4096;
+
+fn ple_align(file_off: u64, row_bytes: usize) -> (u64, usize, usize) {
+    let aligned_off = file_off & !(PLE_PAGE - 1);
+    let in_buf = (file_off - aligned_off) as usize;
+    let aligned_len = (in_buf + row_bytes).next_multiple_of(PLE_PAGE as usize);
+    (aligned_off, in_buf, aligned_len)
+}
+
+struct PleCacheShard {
+    tags: Vec<usize>,
+    data: Vec<u8>,
+}
+
+struct PleDirect {
+    file: std::fs::File,
+    data_start: u64,
+    ty: u32,
+    cols: usize,
+    rows: usize,
+    row_bytes: usize,
+    cache: Option<Vec<Mutex<PleCacheShard>>>,
+    mask: usize,
+}
+
+impl PleDirect {
+    fn open(path: &Path, data_start: u64, ty: u32, cols: usize, rows: usize, row_bytes: usize, cache_mb: usize) -> Result<PleDirect, String> {
+        let file = crate::os::open_direct_only(path).map_err(|e| format!("open O_DIRECT {}: {e}", path.display()))?;
+        let mut probe = crate::deepseek::Aligned::new(PLE_PAGE as usize);
+        let probe_off = data_start & !(PLE_PAGE - 1);
+        let got = crate::os::read_at(&file, probe_off, probe.slice_mut()).map_err(|e| format!("probe O_DIRECT {}: {e}", path.display()))?;
+        if got == 0 {
+            return Err(format!("probe O_DIRECT {} returned 0 bytes", path.display()));
+        }
+        let (cache, mask) = if cache_mb > 0 && row_bytes > 0 {
+            let budget = cache_mb.saturating_mul(1024 * 1024);
+            let per_shard = budget / PLE_SHARDS;
+            let slot_cost = row_bytes + std::mem::size_of::<usize>();
+            let raw_slots = per_shard / slot_cost;
+            if raw_slots > 0 {
+                let slots = 1usize << (usize::BITS - 1 - raw_slots.leading_zeros());
+                let shards = (0..PLE_SHARDS)
+                    .map(|_| Mutex::new(PleCacheShard { tags: vec![usize::MAX; slots], data: vec![0u8; slots * row_bytes] }))
+                    .collect();
+                (Some(shards), slots - 1)
+            } else {
+                (None, 0)
+            }
+        } else {
+            (None, 0)
+        };
+        Ok(PleDirect { file, data_start, ty, cols, rows, row_bytes, cache, mask })
+    }
+
+    fn slot_of(&self, r: usize) -> (usize, usize) {
+        let mut h = (r as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        h ^= h >> 33;
+        ((h as usize) & (PLE_SHARDS - 1), ((h >> 6) as usize) & self.mask)
+    }
+
+    fn row_into(&self, r: usize, out: &mut [f32]) {
+        assert!(r < self.rows, "ple row {r} out of {}", self.rows);
+        let rb = self.row_bytes;
+        if let Some(shards) = &self.cache {
+            let (si, slot) = self.slot_of(r);
+            let guard = shards[si].lock().unwrap_or_else(|e| e.into_inner());
+            if guard.tags[slot] == r {
+                let mut stack = [0u8; 512];
+                let mut heap = Vec::new();
+                let dst = if rb <= stack.len() {
+                    &mut stack[..rb]
+                } else {
+                    heap.resize(rb, 0u8);
+                    &mut heap[..]
+                };
+                let o = slot * rb;
+                dst.copy_from_slice(&guard.data[o..o + rb]);
+                drop(guard);
+                quant::dequantize(self.ty, dst, self.cols, out).expect("dequantize");
+                return;
+            }
+        }
+        let file_off = self.data_start + (r as u64) * (rb as u64);
+        let (aligned_off, in_buf, aligned_len) = ple_align(file_off, rb);
+        thread_local! {
+            static PLE_BUF: std::cell::RefCell<crate::deepseek::Aligned> = std::cell::RefCell::new(crate::deepseek::Aligned::new(8192));
+        }
+        PLE_BUF.with(|cell| {
+            let mut buf = cell.borrow_mut();
+            if buf.cap < aligned_len {
+                *buf = crate::deepseek::Aligned::new(aligned_len);
+            }
+            let got = crate::os::read_at(&self.file, aligned_off, &mut buf.slice_mut()[..aligned_len]).expect("PLE O_DIRECT read");
+            assert!(got >= in_buf + rb, "PLE O_DIRECT short read: got {got}, need {}", in_buf + rb);
+            let raw = &buf.slice()[in_buf..in_buf + rb];
+            if let Some(shards) = &self.cache {
+                let (si, slot) = self.slot_of(r);
+                let mut guard = shards[si].lock().unwrap_or_else(|e| e.into_inner());
+                guard.tags[slot] = r;
+                let o = slot * rb;
+                guard.data[o..o + rb].copy_from_slice(raw);
+            }
+            quant::dequantize(self.ty, raw, self.cols, out).expect("dequantize");
+        });
+    }
+}
+
 pub struct Model {
     _maps: Vec<MappedFile>,
     _owned: Vec<Vec<u8>>,
+    ple_direct: Option<PleDirect>,
     pub cfg: Config,
     t: HashMap<String, W>,
     pub threads: usize,
@@ -147,11 +256,46 @@ impl Model {
             return Err(format!("architecture '{arch}' is not supported yet"));
         }
         let plain = arch != "qwen4exp";
+        let ple_io = std::env::var("LMX_PLE_IO").unwrap_or_default().to_ascii_lowercase();
+        let ple_cache_mb = std::env::var("LMX_PLE_CACHE_MB").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(16);
+        let mut ple_direct: Option<PleDirect> = None;
         let mut maps = Vec::new();
         let mut t = HashMap::new();
         for s in &gm.shards {
+            let mut skip_ple = false;
+            if ple_direct.is_none() && ple_io != "mmap" {
+                if let Some(ti) = s.tensors.iter().find(|ti| ti.name == "per_layer_token_embd.weight") {
+                    if !quant::supported(ti.ggml_type) {
+                        return Err(format!("tensor {} uses unsupported type {}", ti.name, ti.type_name()));
+                    }
+                    let want_direct = ple_io == "direct" || ti.n_bytes >= (64u64 << 20);
+                    if want_direct {
+                        let (_, blk, bsz) = gguf::type_info(ti.ggml_type).unwrap();
+                        let cols = ti.dims[0] as usize;
+                        let rows = (ti.n_elements / ti.dims[0]) as usize;
+                        let row_bytes = (ti.dims[0] / blk * bsz) as usize;
+                        let data_start = s.data_offset + ti.offset;
+                        match PleDirect::open(&s.path, data_start, ti.ggml_type, cols, rows, row_bytes, ple_cache_mb) {
+                            Ok(pd) => {
+                                crate::ipc::log("info", format!("PLE O_DIRECT active ({:.1} MiB, {} MiB cache limit) for {}", ti.n_bytes as f64 / (1024.0 * 1024.0), ple_cache_mb, s.path.display()));
+                                ple_direct = Some(pd);
+                                skip_ple = true;
+                                if s.tensors.len() == 1 {
+                                    continue;
+                                }
+                            }
+                            Err(e) => {
+                                crate::ipc::log("info", format!("PLE O_DIRECT unavailable ({e}), falling back to mmap"));
+                            }
+                        }
+                    }
+                }
+            }
             let map = MappedFile::open(&s.path)?;
             for ti in &s.tensors {
+                if skip_ple && ti.name == "per_layer_token_embd.weight" {
+                    continue;
+                }
                 if !quant::supported(ti.ggml_type) {
                     return Err(format!("tensor {} uses unsupported type {}", ti.name, ti.type_name()));
                 }
@@ -321,7 +465,7 @@ impl Model {
             softcap: meta.get(&format!("{a}.final_logit_softcapping")).and_then(|v| v.as_f64()).unwrap_or(0.0) as f32,
             embed_scale: if a == "gemma4" { bf16_round((hidden as f32).sqrt()) } else { 1.0 },
         };
-        Ok(Model { _maps: maps, _owned: owned, cfg, t, threads: threads.max(1), exp_bias, router_bias, router_scale, exp_scale })
+        Ok(Model { _maps: maps, _owned: owned, ple_direct, cfg, t, threads: threads.max(1), exp_bias, router_bias, router_scale, exp_scale })
     }
 
     pub fn attach(&mut self, path: &Path) -> Result<usize, String> {
@@ -418,7 +562,6 @@ impl Model {
             p2 = p1;
             p1 = tok;
         }
-        let table = self.w("per_layer_token_embd.weight");
         let dim = c.ple_dim;
         let nh = c.ple_heads;
         let per = nh * dim;
@@ -431,18 +574,30 @@ impl Model {
                 ((xv % c.ple_mod[g]) + c.ple_off[g]) as usize
             })
             .collect();
-        {
-            let parts: Vec<&[u8]> = rows.iter().map(|&r| table.row(r)).collect();
-            crate::os::prefetch(&parts);
-        }
-        pool::get().run(toks.len() * nh, |task| {
-            let (t, g) = (task / nh, task % nh);
-            let mut tmp = vec![0f32; dim];
-            table.row_into(rows[task], &mut tmp);
-            for (i, v) in tmp.into_iter().enumerate() {
-                unsafe { ptr.write(t * per + g * dim + i, v) };
+        if let Some(ple) = &self.ple_direct {
+            pool::get().run(toks.len() * nh, |task| {
+                let (t, g) = (task / nh, task % nh);
+                let mut tmp = vec![0f32; dim];
+                ple.row_into(rows[task], &mut tmp);
+                for (i, v) in tmp.into_iter().enumerate() {
+                    unsafe { ptr.write(t * per + g * dim + i, v) };
+                }
+            });
+        } else {
+            let table = self.w("per_layer_token_embd.weight");
+            {
+                let parts: Vec<&[u8]> = rows.iter().map(|&r| table.row(r)).collect();
+                crate::os::prefetch(&parts);
             }
-        });
+            pool::get().run(toks.len() * nh, |task| {
+                let (t, g) = (task / nh, task % nh);
+                let mut tmp = vec![0f32; dim];
+                table.row_into(rows[task], &mut tmp);
+                for (i, v) in tmp.into_iter().enumerate() {
+                    unsafe { ptr.write(t * per + g * dim + i, v) };
+                }
+            });
+        }
         e
     }
 
@@ -766,12 +921,20 @@ impl Model {
         let t2 = if s.h1 as u64 == eos { eos } else { s.h2 as u64 };
         let xb = t0.wrapping_mul(c.ple_mult[0]) ^ t1.wrapping_mul(c.ple_mult[1]);
         let xt = xb ^ t2.wrapping_mul(c.ple_mult[2]);
-        let table = self.w("per_layer_token_embd.weight");
         let mut e = vec![0f32; c.ple_heads * c.ple_dim];
-        for g in 0..c.ple_heads {
-            let xv = if g < c.ple_heads / 2 { xb } else { xt };
-            let row = (xv % c.ple_mod[g]) + c.ple_off[g];
-            table.row_into(row as usize, &mut e[g * c.ple_dim..(g + 1) * c.ple_dim]);
+        if let Some(ple) = &self.ple_direct {
+            for g in 0..c.ple_heads {
+                let xv = if g < c.ple_heads / 2 { xb } else { xt };
+                let row = (xv % c.ple_mod[g]) + c.ple_off[g];
+                ple.row_into(row as usize, &mut e[g * c.ple_dim..(g + 1) * c.ple_dim]);
+            }
+        } else {
+            let table = self.w("per_layer_token_embd.weight");
+            for g in 0..c.ple_heads {
+                let xv = if g < c.ple_heads / 2 { xb } else { xt };
+                let row = (xv % c.ple_mod[g]) + c.ple_off[g];
+                table.row_into(row as usize, &mut e[g * c.ple_dim..(g + 1) * c.ple_dim]);
+            }
         }
         let h = c.hidden;
         let k = self.mv(self.wl(l, "ple_key.weight"), &e);
@@ -1494,4 +1657,63 @@ pub fn draw(dist: &[(u32, f32)], rng: &mut u64) -> u32 {
         }
     }
     dist.last().map(|d| d.0).unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ple_align_handles_aligned_unaligned_and_crossing_rows() {
+        assert_eq!(ple_align(0, 144), (0, 0, 4096));
+        assert_eq!(ple_align(4096, 144), (4096, 0, 4096));
+        assert_eq!(ple_align(144, 144), (0, 144, 4096));
+        assert_eq!(ple_align(4096 - 144, 144), (0, 3952, 4096));
+        assert_eq!(ple_align(4096 - 72, 144), (0, 4024, 8192));
+        assert_eq!(ple_align(4095, 144), (0, 4095, 8192));
+    }
+
+    #[test]
+    fn ple_direct_reads_crossing_rows_and_caches_hits() {
+        let dir = std::env::temp_dir();
+        let pid = std::process::id();
+        let path = dir.join(format!("lmx-ple-direct-test-{pid}.bin"));
+        // IQ4_NL: 32 elements / 18 bytes per block; cols=256 => 8 blocks => 144 bytes/row.
+        let cols = 256usize;
+        let row_bytes = 144usize;
+        let data_start = 4096u64 - 72u64; // row 0 intentionally crosses a 4 KiB page boundary
+        let rows = 64usize;
+        let total = (data_start as usize + rows * row_bytes).next_multiple_of(4096);
+        let mut raw = vec![0u8; total];
+        for r in 0..rows {
+            let off = data_start as usize + r * row_bytes;
+            for b in 0..8 {
+                let bo = off + b * 18;
+                // fp16 1.0 = 0x3C00
+                raw[bo] = 0x00;
+                raw[bo + 1] = 0x3C;
+                for i in 0..16 {
+                    raw[bo + 2 + i] = ((r as u8).wrapping_mul(17).wrapping_add((b * 13 + i) as u8)) & 0xFF;
+                }
+            }
+        }
+        std::fs::write(&path, &raw).expect("write temp ple file");
+        let opened = PleDirect::open(&path, data_start, 20, cols, rows, row_bytes, 1);
+        match opened {
+            Ok(pd) => {
+                for r in [0usize, 1, 28, 29, 63, 0, 29] {
+                    let off = data_start as usize + r * row_bytes;
+                    let mut expect = vec![0f32; cols];
+                    quant::dequantize(20, &raw[off..off + row_bytes], cols, &mut expect).expect("dequant ref");
+                    let mut got = vec![0f32; cols];
+                    pd.row_into(r, &mut got);
+                    assert_eq!(got, expect, "row {r} mismatch");
+                }
+            }
+            Err(e) => {
+                eprintln!("skipping PleDirect fs test: {e}");
+            }
+        }
+        let _ = std::fs::remove_file(&path);
+    }
 }

@@ -40,6 +40,7 @@ shared float red[64];
 shared uint ri[64];
 shared uint sel[16];
 shared float selw[16];
+shared uint need_m;
 
 void main() {
     uint tk = gl_WorkGroupID.x;
@@ -99,7 +100,6 @@ void main() {
         }
         barrier();
     }
-    for (uint i = t; i < p.h; i += 256u) p.mail.v[mb + 128u + i] = floatBitsToUint(p.m.v[tk * p.h + i]);
     if (t == 0u) {
         float s = 0.0;
         for (uint k = 0u; k < p.nu; k++) s += selw[k];
@@ -152,6 +152,11 @@ void main() {
         p.mail.v[mb + 1u] = nm;
         p.mail.v[mb + 27u] = mask;
         p.mail.v[mb + 26u] = nh;
+        need_m = nm > 0u ? 1u : 0u;
+    }
+    barrier();
+    if (need_m != 0u) {
+        for (uint i = t; i < p.h; i += 256u) p.mail.v[mb + 128u + i] = floatBitsToUint(p.m.v[tk * p.h + i]);
     }
     memoryBarrierBuffer();
     barrier();

@@ -182,7 +182,6 @@ fn load(state: &Shared, id: &str, context: usize, variant: Option<&str>, turbo: 
     let (engine, used) = runtime::load(id, compute_threads(), context, prefer.as_deref(), turbo)?;
     let engine = Arc::new(engine);
     let weak = Arc::downgrade(&engine);
-    runtime::start_ram_warm(&engine);
     runtime::WARMING.store(true, Ordering::Relaxed);
     std::thread::spawn(move || runtime::warm(weak));
     let mut s = lock(state);
@@ -832,7 +831,7 @@ fn gpu_mv_cli(path: &str, name: &str, nb: usize) -> Result<(), String> {
     let bytes = match w.kind {
         "mv_q8" => rows * cols + rows * (cols / 32) * 4,
         "mv_bf16" => rows * cols * 2,
-        "mv_q4k" => rows * row_bytes,
+        "mv_q4k" | "mv_q5k" | "mv_q6k" => rows * row_bytes,
         _ => rows * cols * 4,
     } as f64;
     eprintln!("{} per matvec ({:.1} MB) -> {:.0} GB/s effective", format!("{:.3} ms", secs * 1000.0 / reps as f64), bytes / 1e6, bytes * reps as f64 / secs / 1e9);

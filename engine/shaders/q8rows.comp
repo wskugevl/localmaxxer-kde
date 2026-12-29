@@ -13,6 +13,7 @@ layout(push_constant) uniform P {
     F32 s;
     uint cols;
     uint total;
+    uint x_stride;
 } p;
 
 void main() {
@@ -21,7 +22,7 @@ void main() {
     uint nb = p.cols / 32u;
     uint r = i / nb;
     uint b = i - r * nb;
-    uint base = r * p.cols + b * 32u;
+    uint base = r * p.x_stride + b * 32u;
     float amax = 0.0;
     float sum = 0.0;
     for (uint k = 0u; k < 32u; k++) {
