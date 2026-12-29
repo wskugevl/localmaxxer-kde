@@ -28,6 +28,9 @@ uninstall_stage=""
 icon_stage=""
 
 cleanup() {
+  if [ ! -e "$RES_DIR/app" ] && [ -e "$RES_DIR/app.prev" ]; then
+    mv "$RES_DIR/app.prev" "$RES_DIR/app" || true
+  fi
   if [ -n "$app_stage" ]; then rm -rf "$app_stage"; fi
   if [ -n "$eng_stage" ]; then rm -f "$eng_stage"; fi
   if [ -n "$script_stage" ]; then rm -f "$script_stage"; fi

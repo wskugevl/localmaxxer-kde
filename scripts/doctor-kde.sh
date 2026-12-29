@@ -6,10 +6,16 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 LMX_ENV_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/localmaxxer-kde/env"
 if [ -f "$LMX_ENV_FILE" ]; then
   while IFS= read -r lmx_line || [ -n "$lmx_line" ]; do
+    lmx_line="${lmx_line%$'\r'}"
     case "$lmx_line" in ''|'#'*) continue ;; esac
+    lmx_line="${lmx_line#export }"
     lmx_key="${lmx_line%%=*}"
     [ "$lmx_key" != "$lmx_line" ] || continue
     lmx_val="${lmx_line#*=}"
+    case "$lmx_val" in
+      \"*\") lmx_val="${lmx_val#\"}"; lmx_val="${lmx_val%\"}" ;;
+      \'*\') lmx_val="${lmx_val#\'}"; lmx_val="${lmx_val%\'}" ;;
+    esac
     case "$lmx_key" in LMX_*|GEMINI_API_KEY) ;; *) continue ;; esac
     case "$lmx_key" in *[!A-Za-z0-9_]*) continue ;; esac
     eval "lmx_cur=\"\${$lmx_key:-}\""

@@ -150,7 +150,10 @@ def _reset_model(model) -> None:
                 pass
 
 
-def _stop_proc(proc: subprocess.Popen[bytes] | None) -> None:
+def _stop_proc(proc: subprocess.Popen[bytes] | None, close_stdout: bool = False) -> None:
+    """Terminate pw-record. Only the thread that reads proc.stdout may close it (close_stdout=True):
+    closing it from read_cmds() while the main thread is blocked in read() raises
+    'RuntimeError: reentrant call' / undefined behaviour."""
     if proc is None:
         return
     if proc.poll() is None:
@@ -163,10 +166,10 @@ def _stop_proc(proc: subprocess.Popen[bytes] | None) -> None:
                 proc.wait(timeout=1.0)
             except subprocess.TimeoutExpired:
                 pass
-    if proc.stdout is not None:
+    if close_stdout and proc.stdout is not None:
         try:
             proc.stdout.close()
-        except OSError:
+        except (OSError, ValueError, RuntimeError):
             pass
 
 
@@ -193,7 +196,16 @@ def serve(args: argparse.Namespace) -> int:
     cond = threading.Condition()
     proc_holder: list[subprocess.Popen[bytes] | None] = [None]
     proc_lock = threading.Lock()
+    # model.predict() / _reset_model() and the tracker are only touched by the main thread;
+    # read_cmds() requests a reset through this event instead of racing ONNX.
+    reset_pending = threading.Event()
     last_trigger = 0.0
+
+    def consume_reset() -> None:
+        if reset_pending.is_set():
+            reset_pending.clear()
+            tracker.reset()
+            _reset_model(model)
 
     def close_active() -> None:
         with proc_lock:
@@ -218,8 +230,7 @@ def serve(args: argparse.Namespace) -> int:
                 with cond:
                     cond.notify_all()
             elif cmd == "resume":
-                tracker.reset()
-                _reset_model(model)
+                reset_pending.set()
                 paused.clear()
                 _emit({"event": "resumed"})
                 with cond:
@@ -267,9 +278,16 @@ def serve(args: argparse.Namespace) -> int:
             continue
 
         with proc_lock:
-            proc_holder[0] = proc
+            # A pause/quit may have arrived while spawning: close_active() could not see this proc yet.
+            late = paused.is_set() or shutdown.is_set()
+            if not late:
+                proc_holder[0] = proc
+        if late:
+            _stop_proc(proc, close_stdout=True)
+            continue
 
         buf = bytearray()
+        consume_reset()
         tracker.reset()
         triggered = False
         try:
@@ -284,6 +302,7 @@ def serve(args: argparse.Namespace) -> int:
                 frame = bytes(buf[:CHUNK_BYTES])
                 del buf[:CHUNK_BYTES]
                 audio = np.frombuffer(frame, dtype=np.int16)
+                consume_reset()
                 preds = model.predict(audio)
                 now = time.monotonic()
                 if (now - last_trigger) < args.cooldown:
@@ -303,7 +322,10 @@ def serve(args: argparse.Namespace) -> int:
         except (OSError, ValueError):
             pass
         finally:
-            close_active()
+            with proc_lock:
+                if proc_holder[0] is proc:
+                    proc_holder[0] = None
+            _stop_proc(proc, close_stdout=True)
 
         if shutdown.is_set() or paused.is_set():
             if triggered:

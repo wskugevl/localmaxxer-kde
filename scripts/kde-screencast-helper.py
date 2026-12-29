@@ -138,18 +138,28 @@ def _close_session(bus, session_handle: str) -> None:
         pass
 
 
-def _save_rgb_image(out_path: Path, raw_rgb: bytes, w: int, h: int) -> None:
-    try:
-        from PIL import Image
+def _save_rgb_image(out_path: Path, raw_rgb: bytes, w: int, h: int, stride: int = 0) -> None:
+    from PIL import Image
 
+    row_stride = stride if stride >= w * 3 else (((w * 3) + 3) & ~3)
+    if len(raw_rgb) >= row_stride * h:
+        img = Image.frombytes("RGB", (w, h), raw_rgb, "raw", "RGB", row_stride, 1)
+    else:
         img = Image.frombytes("RGB", (w, h), raw_rgb)
-        fmt = "JPEG" if out_path.suffix.lower() in (".jpg", ".jpeg") else "PNG"
-        img.save(out_path, format=fmt)
-        return
+    fmt = "JPEG" if out_path.suffix.lower() in (".jpg", ".jpeg") else "PNG"
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = out_path.with_name(f".{out_path.name}.tmp.{os.getpid()}.{secrets.token_hex(4)}")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            img.save(fh, format=fmt)
+        os.replace(tmp, out_path)
     except Exception:
-        pass
-    # Fallback: write raw RGB bytes if Pillow is unavailable
-    _write_atomic(out_path, raw_rgb)
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 def run_screencast(init_only: bool, once_out: str, token_file: str, max_width: int) -> int:
@@ -278,7 +288,17 @@ def run_screencast(init_only: bool, once_out: str, token_file: str, max_width: i
                     raw_rgb = bytes(map_info.data)
                 finally:
                     buf.unmap(map_info)
-                _save_rgb_image(Path(once_out), raw_rgb, out_w, out_h)
+                stride = 0
+                try:
+                    gi.require_version("GstVideo", "1.0")
+                    from gi.repository import GstVideo
+
+                    vmeta = GstVideo.buffer_get_video_meta(buf)
+                    if vmeta is not None and vmeta.n_planes > 0:
+                        stride = int(vmeta.stride[0])
+                except Exception:
+                    stride = 0
+                _save_rgb_image(Path(once_out), raw_rgb, out_w, out_h, stride=stride)
                 print(f"OK {out_w} {out_h}", flush=True)
                 return 0
 

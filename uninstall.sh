@@ -6,7 +6,8 @@ say() { printf '  %s\n' "$*"; }
 share="${XDG_DATA_HOME:-$HOME/.local/share}"
 dir="${LMX_INSTALL_DIR:-$share/LocalMaxxer/app}"
 if [ -x "$dir/localmaxxer" ] && [ -d "$dir/resources/app" ]; then
-  pkill -f "$dir/" 2>/dev/null || true
+  pkill -f "$dir/localmaxxer" 2>/dev/null || true
+  pkill -f "$dir/resources/app/bin/lmx-engine" 2>/dev/null || true
   sleep 1
   rm -rf "$dir"
 elif [ -e "$dir" ]; then

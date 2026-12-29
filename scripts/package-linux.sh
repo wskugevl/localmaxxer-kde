@@ -74,6 +74,8 @@ sed -e "s/^PAYLOAD_BYTES=0\$/PAYLOAD_BYTES=$bytes/" -e "s/^PAYLOAD_SHA256=\$/PAY
 grep -q "^PAYLOAD_BYTES=$bytes\$" "$OUT/$run" && grep -q "^PAYLOAD_SHA256=$sum\$" "$OUT/$run" || { echo "Could not build $run from install.sh" >&2; exit 1; }
 cat "$OUT/$NAME" >>"$OUT/$run"
 chmod 755 "$OUT/$run"
+# Checksum consumed by the in-app updater (app/src/main/update.ts): `sha256sum` format "<hex>  <name>".
+(cd "$OUT" && sha256sum "$run" > "$run.sha256")
 echo "Done: $OUT/$NAME ($(du -m "$OUT/$NAME" | cut -f1) MB) and $OUT/$run"
 echo "SHA-256: $(cut -d' ' -f1 "$OUT/$NAME.sha256")"
-echo "Upload $NAME, $NAME.sha256 and $run to the GitHub release tagged v$version."
+echo "Upload $NAME, $NAME.sha256, $run and $run.sha256 to the GitHub release tagged v$version."
