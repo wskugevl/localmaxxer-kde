@@ -1645,3 +1645,70 @@ test('P2+: agentBrowser normalizeBrowserUrl rejects non-http(s) schemes while ke
   assert.equal(normalizeBrowserUrl('https://example.com/ok'), 'https://example.com/ok');
   assert.equal(normalizeBrowserUrl('http://example.com/ok'), 'http://example.com/ok');
 });
+
+test('Vision: localVision converts BGRA->RGB, strips raw file paths, and respects pixel budget', () => {
+  const { bgraToRgb, fitImageSize, prepareLocalGenerateImages } = require(path.join(root, 'app/dist/main/localVision.js'));
+
+  // 1. Premultiplied BGRA -> RGB (opaque red + 50% green composited over white)
+  const bgra = Buffer.from([
+    0, 0, 255, 255, // B=0, G=0, R=255, A=255 -> RGB (255, 0, 0)
+    0, 128, 0, 128, // B=0, G=128, R=0, A=128 -> bg=127 -> RGB (127, 255, 127)
+  ]);
+  const rgb = bgraToRgb(bgra, 2, 1);
+  assert.deepEqual([...rgb], [255, 0, 0, 127, 255, 127]);
+
+  // 2. fitImageSize caps pixel area while preserving aspect ratio
+  const fit = fitImageSize(2000, 1000, 500_000);
+  assert.ok(fit.width * fit.height <= 500_000);
+  assert.ok(fit.width > fit.height);
+
+  // 3. prepareLocalGenerateImages decodes data:image/ URLs and strips raw host file paths
+  let resizedTo = null;
+  const fakeFactory = {
+    createFromDataURL(url) {
+      assert.ok(url.startsWith('data:image/png;base64,'));
+      let curW = 1600;
+      let curH = 1200;
+      const api = {
+        isEmpty: () => false,
+        getSize: () => ({ width: curW, height: curH }),
+        resize: ({ width, height }) => {
+          resizedTo = { width, height };
+          curW = width;
+          curH = height;
+          return api;
+        },
+        toBitmap: () => {
+          const buf = Buffer.alloc(curW * curH * 4);
+          for (let i = 0; i < curW * curH; i++) {
+            buf[i * 4] = 10;     // B
+            buf[i * 4 + 1] = 20; // G
+            buf[i * 4 + 2] = 30; // R
+            buf[i * 4 + 3] = 255;
+          }
+          return buf;
+        },
+      };
+      return api;
+    },
+  };
+
+  const out = prepareLocalGenerateImages(
+    {
+      type: 'generate',
+      id: 'v1',
+      messages: [
+        { role: 'user', content: 'describe', images: ['data:image/png;base64,AAAA', '/etc/passwd'] },
+      ],
+    },
+    fakeFactory,
+  );
+  assert.ok(resizedTo, 'oversized image should be downscaled to pixel budget');
+  assert.equal(out.messages[0].images.length, 1, 'raw file path must be stripped');
+  const im0 = out.messages[0].images[0];
+  assert.equal(im0.w, resizedTo.width);
+  assert.equal(im0.h, resizedTo.height);
+  const decoded = Buffer.from(im0.rgb, 'base64');
+  assert.equal(decoded.length, im0.w * im0.h * 3);
+  assert.deepEqual([...decoded.subarray(0, 3)], [30, 20, 10]);
+});

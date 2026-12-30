@@ -26,6 +26,7 @@ mod simd;
 mod tokenizer;
 mod tuner;
 mod tts;
+mod vision;
 mod whisper;
 #[path = "posix.rs"]
 mod os;
@@ -127,6 +128,7 @@ fn model_state(s: &State, reason: &str) -> Json {
         .set("context", s.model.as_ref().map(|m| m.context))
         .set("variant", s.model.as_ref().and_then(|m| m.variant.clone()))
         .set("turbo", s.model.as_ref().map(|m| if m.engine.deep.is_some() { m.turbo } else { m.engine.turbo }))
+        .set("vision", s.model.as_ref().map(|m| m.engine.vision.is_some()).unwrap_or(false))
         .set("gpu_off", s.model.as_ref().and_then(|m| m.engine.slow.clone()))
         .set("idle_unload_secs", s.idle_unload_secs)
         .set("image", image::ACTIVE.load(Ordering::SeqCst))
@@ -960,8 +962,25 @@ fn generate_cli(path: &str, msg: &str, max_new: usize, effort: &str) -> Result<(
         Some(p) => std::fs::read_to_string(p).map_err(|e| format!("cannot read {p}: {e}"))?,
         None => msg.to_string(),
     };
-    let msgs = [tokenizer::ChatMessage::new("user", text)];
-    let ids = tokenizer::chat_prompt(&tok, &msgs, effort)?;
+    let mut user_msg = tokenizer::ChatMessage::new("user", text);
+    let cli_img = if let Ok(img_path) = std::env::var("LMX_IMAGE") {
+        let g = gm.as_mut().ok_or("GPU is required for LMX_IMAGE")?;
+        let mp = vision::find_mmproj(std::path::Path::new(path)).ok_or("no mmproj*.gguf found for this model")?;
+        let enc = vision::VisionEncoder::open(&mp)?;
+        let (rgb, iw, ih) = vision::load_image_file_rgb(std::path::Path::new(img_path.trim()))?;
+        let eimg = g.encode_image(&enc, &rgb, iw, ih)?;
+        user_msg.images.push(tokenizer::ChatImage { w: iw, h: ih, rgb, hash: 1 });
+        Some(eimg)
+    } else {
+        None
+    };
+    let msgs = [user_msg];
+    let (ids, img_slots) = if let Some(ref eimg) = cli_img {
+        tokenizer::chat_prompt_full_images(&tok, &msgs, effort, None, true, &[(eimg.n_tokens(), 1)])?
+    } else {
+        (tokenizer::chat_prompt(&tok, &msgs, effort)?, Vec::new())
+    };
+    let img_tok = model.cfg.image_token_id.or_else(|| tok.special("<|image_pad|>")).unwrap_or(248056);
     let reps = std::env::var("LMX_REPEAT").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(1).max(1);
     for rep in 0..reps {
         if reps > 1 {
@@ -1054,6 +1073,54 @@ fn generate_cli(path: &str, msg: &str, max_new: usize, effort: &str) -> Result<(
         let (chunk, swaps) = if batched { (nb, runtime::PREFILL_SWAPS_PER_TOKEN * nb) } else { (1, 48) };
         let t_pre = std::time::Instant::now();
         let mut logits = None;
+        if let (Some(eimg), Some(slot)) = (cli_img.as_ref(), img_slots.first()) {
+            let pre_toks = &ids[..slot.start];
+            for ch in pre_toks.chunks(chunk) {
+                step(ch, false, swaps, None)?;
+            }
+            drop(step);
+            {
+                let (g, gsess) = (gm.as_mut().unwrap(), gs.as_mut().unwrap());
+                g.forward_image(gsess, eimg, img_tok, false)?;
+                g.maintain_n(eimg.n_tokens(), swaps)?;
+            }
+            let post_toks = &ids[slot.start + slot.len..];
+            let n_post = post_toks.len().div_ceil(chunk);
+            for (i, ch) in post_toks.chunks(chunk).enumerate() {
+                let (g, gsess) = (gm.as_mut().unwrap(), gs.as_mut().unwrap());
+                logits = g.forward_batch(gsess, ch, i + 1 == n_post)?;
+                g.maintain_n(ch.len(), swaps)?;
+            }
+            let pre = t_pre.elapsed().as_secs_f64();
+            eprintln!("prompt (vision): {} tokens ({} image) in {:.2}s ({:.1} tok/s)", ids.len(), eimg.n_tokens(), pre, ids.len() as f64 / pre);
+            let stops: Vec<u32> = ["<|im_end|>", "<|endoftext|>"].iter().filter_map(|t| tok.special(t)).chain(Some(tok.eos)).collect();
+            let mut dec = tokenizer::StreamDecoder::default();
+            let t_gen = std::time::Instant::now();
+            let mut n = 0;
+            let mut out = std::io::stdout();
+            while n < max_new {
+                let next = model::argmax(logits.as_ref().ok_or("no logits")?);
+                if stops.contains(&next) {
+                    break;
+                }
+                let piece = dec.push(&tok, next);
+                let _ = out.write_all(piece.as_bytes());
+                let _ = out.flush();
+                n += 1;
+                if n < max_new {
+                    let (g, gsess) = (gm.as_mut().unwrap(), gs.as_mut().unwrap());
+                    logits = g.forward_batch(gsess, &[next], true)?;
+                    g.maintain_n(1, 3)?;
+                }
+            }
+            let _ = out.write_all(b"\n");
+            let secs = t_gen.elapsed().as_secs_f64();
+            eprintln!("generated {n} tokens in {:.2}s ({:.2} tok/s, vision)", secs, n as f64 / secs.max(1e-6));
+            if let Some(g) = gm.as_mut() {
+                eprintln!("decode: {}", g.take_stats(n.max(1)));
+            }
+            continue;
+        }
         let n_chunks = ids.len().div_ceil(chunk);
         for (i, ch) in ids.chunks(chunk).enumerate() {
             logits = step(ch, i + 1 == n_chunks, swaps, None)?;

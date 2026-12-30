@@ -16,6 +16,8 @@ pub struct Engine {
     pub gpu: std::sync::Mutex<Option<GpuState>>,
     pub deep: Option<Mutex<Deep>>,
     pub tok: tokenizer::Tokenizer,
+    pub vision: Option<Arc<crate::vision::VisionEncoder>>,
+    vision_cache: Mutex<std::collections::HashMap<u64, Arc<crate::vision::EncodedImage>>>,
     usage_path: PathBuf,
     pub turbo: bool,
     pub slow: Option<String>,
@@ -345,6 +347,9 @@ impl GpuState {
         let mut probe = c.clone();
         probe.push(0);
         let from = self.prepare(&probe)?;
+        if c[from..].iter().any(|&t| t >= 0x8000_0000) {
+            return Err("vision session cannot replay after late sync".into());
+        }
         let chunk = self.model.prefill_chunk();
         self.model.careful = true;
         let r = c[from..].chunks(chunk).try_for_each(|ch| if self.stopped() { Err(STOPPED.to_string()) } else { self.feed_once(ch, false, 0).map(|_| ()) });
@@ -369,6 +374,21 @@ impl GpuState {
                 self.spec_once(anchor, k, params, rng)
             }
             r => r,
+        }
+    }
+
+    fn feed_image(&mut self, img: &crate::vision::EncodedImage, keys: &[u32], img_tok: u32, want: bool, swaps: usize) -> Result<Option<Vec<f32>>, String> {
+        let (s, c) = self.live.as_mut().ok_or("no active session")?;
+        match self.model.forward_image(s, img, img_tok, want) {
+            Ok(r) => {
+                c.extend_from_slice(keys);
+                self.model.maintain_n(img.n_tokens(), swaps)?;
+                Ok(r)
+            }
+            Err(e) => {
+                self.live = None;
+                Err(e)
+            }
         }
     }
 
@@ -572,6 +592,14 @@ pub fn variant_for(id: &str, prefer: &str) -> Option<String> {
     variant_at(id, &find_variant(id, Some(prefer))?)
 }
 
+pub fn mmproj_path(id: &str) -> Option<PathBuf> {
+    let dir = models_dir().join(id);
+    if !dir.is_dir() {
+        return None;
+    }
+    crate::vision::find_mmproj(&dir)
+}
+
 pub fn load(id: &str, threads: usize, context: usize, prefer: Option<&str>, turbo: bool) -> Result<(Engine, Option<String>), String> {
     let tdir = if turbo { drafter_dir(id) } else { None };
     let mut active = false;
@@ -585,9 +613,24 @@ pub fn load(id: &str, threads: usize, context: usize, prefer: Option<&str>, turb
         let probe = crate::hw::probe();
         let (index, vram) = probe.compute_gpu().map(|g| (g.index, g.usable_vram_bytes())).unwrap_or((0, 0));
         let deep = Deep::open(&path, index, vram, context, read_usage(&usage_path, deepseek::LAYERS, deepseek::NEXP), &tok, true)?;
-        return Ok((Engine { model: None, gpu: std::sync::Mutex::new(None), deep: Some(Mutex::new(deep)), tok, usage_path, turbo, slow: None }, used));
+        return Ok((Engine { model: None, gpu: std::sync::Mutex::new(None), deep: Some(Mutex::new(deep)), tok, vision: None, vision_cache: Mutex::new(std::collections::HashMap::new()), usage_path, turbo, slow: None }, used));
     }
     let model = Arc::new(model::Model::load(Path::new(&path), threads)?);
+    let vision = crate::vision::find_mmproj(&path).and_then(|vp| match crate::vision::VisionEncoder::open(&vp) {
+        Ok(ve) => {
+            if ve.cfg.proj_dim != model.cfg.hidden {
+                ipc::log("warn", format!("ignoring mmproj {}: proj_dim {} != model hidden {}", vp.display(), ve.cfg.proj_dim, model.cfg.hidden));
+                None
+            } else {
+                ipc::log("info", format!("vision encoder ready (ephemeral VRAM offload): {}", vp.display()));
+                Some(Arc::new(ve))
+            }
+        }
+        Err(e) => {
+            ipc::log("warn", format!("vision encoder unavailable ({}): {e}", vp.display()));
+            None
+        }
+    });
     let mut slow = None;
     let gpu = if std::env::var("LMX_CPU").is_ok() {
         None
@@ -641,7 +684,7 @@ pub fn load(id: &str, threads: usize, context: usize, prefer: Option<&str>, turb
             }
         }
     };
-    Ok((Engine { model: Some(model), gpu: std::sync::Mutex::new(gpu), deep: None, tok, usage_path, turbo: active, slow }, used))
+    Ok((Engine { model: Some(model), gpu: std::sync::Mutex::new(gpu), deep: None, tok, vision, vision_cache: Mutex::new(std::collections::HashMap::new()), usage_path, turbo: active, slow }, used))
 }
 
 pub const PREFILL_SWAPS_PER_TOKEN: usize = 4;
@@ -1789,13 +1832,55 @@ fn redo(id: &str) {
     ipc::send(&Json::obj().set("type", "tokens").set("id", id).set("text", "").set("count", 0usize).set("think", false).set("redo", true));
 }
 
-fn run_turn(engine: &Engine, id: &str, ids: &[u32], params: &GenParams, cancel: &Arc<AtomicBool>, base_len: usize) -> Result<Turn, String> {
+type PromptImages = Vec<(usize, usize, Arc<crate::vision::EncodedImage>)>;
+
+fn prepare_prompt_images(engine: &Engine, messages: &[ChatMessage]) -> Result<(Vec<(usize, u64)>, Vec<Arc<crate::vision::EncodedImage>>), String> {
+    let mut raw: Vec<&tokenizer::ChatImage> = Vec::new();
+    for m in messages {
+        if m.role == "user" {
+            for im in &m.images {
+                raw.push(im);
+            }
+        }
+    }
+    if raw.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let enc = engine.vision.as_ref().ok_or("this model has no mmproj vision encoder installed")?;
+    let mut counts = Vec::with_capacity(raw.len());
+    let mut encoded = Vec::with_capacity(raw.len());
+    for im in raw {
+        let cached = engine.vision_cache.lock().unwrap_or_else(|e| e.into_inner()).get(&im.hash).cloned();
+        let eimg = if let Some(hit) = cached {
+            hit
+        } else {
+            let mut gpu_guard = engine.gpu.lock().unwrap_or_else(|e| e.into_inner());
+            let st = gpu_guard.as_mut().ok_or("GPU is required for vision encoding")?;
+            let out = Arc::new(st.model.encode_image(enc, &im.rgb, im.w, im.h)?);
+            let mut cache = engine.vision_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if cache.len() >= 16 {
+                cache.clear();
+            }
+            cache.insert(im.hash, Arc::clone(&out));
+            out
+        };
+        counts.push((eimg.n_tokens(), im.hash));
+        encoded.push(eimg);
+    }
+    Ok((counts, encoded))
+}
+
+fn attach_image_spans(slots: Vec<tokenizer::ImageSlot>, imgs: &[Arc<crate::vision::EncodedImage>]) -> PromptImages {
+    slots.into_iter().filter_map(|s| imgs.get(s.img_idx).map(|im| (s.start, s.len, Arc::clone(im)))).collect()
+}
+
+fn run_turn(engine: &Engine, id: &str, ids: &[u32], images: &PromptImages, params: &GenParams, cancel: &Arc<AtomicBool>, base_len: usize) -> Result<Turn, String> {
     if let Some(d) = &engine.deep {
         return deep_turn(engine, d, id, ids, params, cancel, base_len);
     }
     let mut leads = Vec::new();
     loop {
-        match turn_once(engine, id, ids, params, cancel, base_len, &leads)? {
+        match turn_once(engine, id, ids, images, params, cancel, base_len, &leads)? {
             Ok(t) => return Ok(t),
             Err(lead) => {
                 redo(id);
@@ -1805,7 +1890,7 @@ fn run_turn(engine: &Engine, id: &str, ids: &[u32], params: &GenParams, cancel: 
     }
 }
 
-fn turn_once(engine: &Engine, id: &str, ids: &[u32], params: &GenParams, cancel: &Arc<AtomicBool>, base_len: usize, leads: &[u32]) -> Result<Result<Turn, u32>, String> {
+fn turn_once(engine: &Engine, id: &str, ids: &[u32], images: &PromptImages, params: &GenParams, cancel: &Arc<AtomicBool>, base_len: usize, leads: &[u32]) -> Result<Result<Turn, u32>, String> {
     let own;
     let params = if engine.tok.lfm_tools {
         own = GenParams { temp: 0.2, top_k: 80, top_p: 1.0, ..params.clone() };
@@ -1850,18 +1935,47 @@ fn turn_once(engine: &Engine, id: &str, ids: &[u32], params: &GenParams, cancel:
     if near {
         save(&mut gpu_guard);
     }
+    let img_tok = cpu.cfg.image_token_id.or_else(|| tok.special("<|image_pad|>")).unwrap_or(248056);
     let mut done = reused;
     let long = ids.len() - reused > 32;
     for (a, b) in [(reused, split), (split, hold)] {
-        for ch in ids[a..b].chunks(chunk) {
-            if long {
-                ipc::send(&Json::obj().set("type", "gen_progress").set("id", id).set("read", done).set("total", ids.len()));
-            }
-            done += ch.len();
+        let mut cur = a;
+        while cur < b {
             if cancel.load(Ordering::Relaxed) {
                 cancelled = true;
                 break;
             }
+            if let Some(&(is, il, ref im)) = images.iter().find(|&&(is, il, _)| cur >= is && cur < is + il) {
+                if cur != is {
+                    return Err("cannot resume KV cache mid-image".into());
+                }
+                if long {
+                    ipc::send(&Json::obj().set("type", "gen_progress").set("id", id).set("read", done).set("total", ids.len()));
+                }
+                let end_im = is + il;
+                let st = gpu_guard.as_mut().ok_or("GPU is required for vision prefill")?;
+                match st.feed_image(im, &ids[is..end_im], img_tok, false, PREFILL_SWAPS_PER_TOKEN * il) {
+                    Ok(_) => {}
+                    Err(e) if e == STOPPED => {
+                        cancelled = true;
+                        break;
+                    }
+                    Err(e) => {
+                        ipc::log("error", format!("GPU image forward failed: {e}"));
+                        return Err(e);
+                    }
+                }
+                done += il;
+                cur = end_im;
+                continue;
+            }
+            let next_im = images.iter().filter(|&&(is, _, _)| is > cur && is < b).map(|&(is, _, _)| is).min().unwrap_or(b);
+            let seg_end = (cur + chunk).min(next_im);
+            let ch = &ids[cur..seg_end];
+            if long {
+                ipc::send(&Json::obj().set("type", "gen_progress").set("id", id).set("read", done).set("total", ids.len()));
+            }
+            done += ch.len();
             match run(&mut gpu_guard, cpu, &mut s, ch, false, PREFILL_SWAPS_PER_TOKEN * ch.len()) {
                 Ok(_) => {}
                 Err(e) if e == STOPPED => {
@@ -1873,6 +1987,7 @@ fn turn_once(engine: &Engine, id: &str, ids: &[u32], params: &GenParams, cancel:
                     return Err(e);
                 }
             }
+            cur = seg_end;
         }
         if a == reused && split > reused && !cancelled {
             if let Some(st) = gpu_guard.as_mut() {
@@ -2256,13 +2371,21 @@ pub fn generate(engine: Arc<Engine>, id: String, mut messages: Vec<ChatMessage>,
     if engine.deep.is_none() {
         messages.insert(noted as usize, ChatMessage::new("system", tools::STYLE));
     }
-    let mut ids = match tokenizer::chat_prompt(&engine.tok, &messages, params.effort) {
-        Ok(ids) => ids,
+    let (img_counts, encoded_imgs) = match prepare_prompt_images(&engine, &messages) {
+        Ok(v) => v,
         Err(e) => {
             ipc::send(&Json::obj().set("type", "error").set("id", &id).set("message", e));
             return;
         }
     };
+    let (mut ids, img_slots) = match tokenizer::chat_prompt_full_images(&engine.tok, &messages, params.effort, None, true, &img_counts) {
+        Ok(v) => v,
+        Err(e) => {
+            ipc::send(&Json::obj().set("type", "error").set("id", &id).set("message", e));
+            return;
+        }
+    };
+    let prompt_imgs = attach_image_spans(img_slots, &encoded_imgs);
     if params.summary {
         tokenizer::close_think(&engine.tok, &mut ids);
         params.effort = Effort::Off;
@@ -2272,7 +2395,7 @@ pub fn generate(engine: Arc<Engine>, id: String, mut messages: Vec<ChatMessage>,
     if params.name && engine.deep.is_none() {
         name_chat(&engine, &id, &messages, params.effort, None, base_len, stop_with(&cancel));
     }
-    match run_turn(&engine, &id, &ids, &params, &cancel, base_len) {
+    match run_turn(&engine, &id, &ids, &prompt_imgs, &params, &cancel, base_len) {
         Ok(t) => {
             ipc::send(&Json::obj().set("type", "done").set("id", &id).set("cancelled", t.cancelled).set("stats", done_json(&t, t.n, t.secs, t.ttft_ms).set("parts", parts(&engine.tok, &messages, None, t.n))));
             if params.name && engine.deep.is_some() {
@@ -2690,18 +2813,26 @@ pub fn generate_agent(engine: Arc<Engine>, id: String, mut messages: Vec<ChatMes
             params.act_first = step == 0 || nudged_now;
             nudged_now = false;
         }
-        let mut ids = match tokenizer::chat_prompt_with(&engine.tok, &messages, params.effort, Some(&tools_json)) {
-            Ok(ids) => ids,
+        let (img_counts, encoded_imgs) = match prepare_prompt_images(&engine, &messages) {
+            Ok(v) => v,
             Err(e) => {
                 ipc::send(&Json::obj().set("type", "error").set("id", &id).set("message", e));
                 return;
             }
         };
+        let (mut ids, img_slots) = match tokenizer::chat_prompt_full_images(&engine.tok, &messages, params.effort, Some(&tools_json), true, &img_counts) {
+            Ok(v) => v,
+            Err(e) => {
+                ipc::send(&Json::obj().set("type", "error").set("id", &id).set("message", e));
+                return;
+            }
+        };
+        let prompt_imgs = attach_image_spans(img_slots, &encoded_imgs);
         if params.summary {
             tokenizer::close_think(&engine.tok, &mut ids);
             params.effort = Effort::Off;
         }
-        let mut turn = match run_turn(&engine, &id, &ids, &params, &cancel, base_len) {
+        let mut turn = match run_turn(&engine, &id, &ids, &prompt_imgs, &params, &cancel, base_len) {
             Ok(t) => t,
             Err(e) => {
                 ipc::send(&Json::obj().set("type", "error").set("id", &id).set("message", e));
@@ -3512,6 +3643,24 @@ pub fn parse_messages(msg: &Json) -> Vec<ChatMessage> {
                             }
                         }
                         cm.tool_calls.push(tokenizer::ToolCall { name: name.to_string(), args });
+                    }
+                }
+                if let Some(imgs) = m.get("images").and_then(|v| v.as_arr()) {
+                    for item in imgs {
+                        let decoded = if let (Some(w), Some(h), Some(b64)) = (item.num_of("w"), item.num_of("h"), item.str_of("rgb")) {
+                            let (w, h) = (w as usize, h as usize);
+                            crate::vision::decode_base64(b64).ok().filter(|rgb| w > 0 && h > 0 && rgb.len() >= w * h * 3).map(|rgb| (rgb, w, h))
+                        } else {
+                            None
+                        };
+                        if let Some((rgb, w, h)) = decoded {
+                            let mut hash = 0xcbf29ce484222325u64;
+                            for b in (w as u64).to_le_bytes().into_iter().chain((h as u64).to_le_bytes()).chain(rgb.iter().copied()) {
+                                hash ^= b as u64;
+                                hash = hash.wrapping_mul(0x100000001b3);
+                            }
+                            cm.images.push(tokenizer::ChatImage { w, h, rgb, hash });
+                        }
                     }
                 }
                 Some(cm)

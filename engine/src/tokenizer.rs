@@ -712,11 +712,27 @@ impl Effort {
 }
 
 #[derive(Clone, Default)]
+pub struct ChatImage {
+    pub w: usize,
+    pub h: usize,
+    pub rgb: Vec<u8>,
+    pub hash: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct ImageSlot {
+    pub start: usize,
+    pub len: usize,
+    pub img_idx: usize,
+}
+
+#[derive(Clone, Default)]
 pub struct ChatMessage {
     pub role: String,
     pub content: String,
     pub reasoning: String,
     pub tool_calls: Vec<ToolCall>,
+    pub images: Vec<ChatImage>,
 }
 
 #[derive(Clone, Debug)]
@@ -1101,26 +1117,40 @@ pub fn close_think(tok: &Tokenizer, ids: &mut Vec<u32>) {
 }
 
 pub fn chat_prompt_full(tok: &Tokenizer, messages: &[ChatMessage], effort: Effort, tools: Option<&str>, add_gen: bool) -> Result<Vec<u32>, String> {
+    chat_prompt_full_images(tok, messages, effort, tools, add_gen, &[]).map(|(ids, _)| ids)
+}
+
+pub fn chat_prompt_full_images(
+    tok: &Tokenizer,
+    messages: &[ChatMessage],
+    effort: Effort,
+    tools: Option<&str>,
+    add_gen: bool,
+    img_counts: &[(usize, u64)],
+) -> Result<(Vec<u32>, Vec<ImageSlot>), String> {
     if tok.lfm_tools {
-        return lfm_prompt(tok, messages, effort, tools, add_gen);
+        return lfm_prompt(tok, messages, effort, tools, add_gen).map(|ids| (ids, Vec::new()));
     }
     if tok.style == ChatStyle::DeepSeek {
-        return deepseek_prompt(tok, messages, effort, tools, add_gen);
+        return deepseek_prompt(tok, messages, effort, tools, add_gen).map(|ids| (ids, Vec::new()));
     }
     if tok.style == ChatStyle::Harmony {
-        return harmony_prompt(tok, messages, effort, add_gen);
+        return harmony_prompt(tok, messages, effort, add_gen).map(|ids| (ids, Vec::new()));
     }
     if tok.style == ChatStyle::Glm {
-        return glm_prompt(tok, messages, effort, add_gen);
+        return glm_prompt(tok, messages, effort, add_gen).map(|ids| (ids, Vec::new()));
     }
     if tok.style == ChatStyle::Gemma {
-        return gemma_prompt(tok, messages, effort, add_gen);
+        return gemma_prompt(tok, messages, effort, add_gen).map(|ids| (ids, Vec::new()));
     }
     let tools = tools.filter(|_| supports_tools(tok));
     let sp = |t: &str| tok.special(t).ok_or(format!("vocabulary has no {t}"));
     let (start, end, think, think_end) = (sp("<|im_start|>")?, sp("<|im_end|>")?, sp("<think>")?, sp("</think>")?);
+    let vis_tokens = tok.special("<|vision_start|>").zip(tok.special("<|vision_end|>"));
     let style = tok.style;
     let mut ids: Vec<u32> = tok.bos.into_iter().collect();
+    let mut slots: Vec<ImageSlot> = Vec::new();
+    let mut img_cursor = 0usize;
     let sys_msgs: Vec<&ChatMessage> = messages.iter().filter(|m| m.role == "system" || m.role == "developer").collect();
     if style == ChatStyle::Qwen4 || tools.is_some() {
         ids.push(start);
@@ -1155,9 +1185,34 @@ pub fn chat_prompt_full(tok: &Tokenizer, messages: &[ChatMessage], effort: Effor
             continue;
         }
         match role {
-            "system" | "user" => {
+            "system" => {
                 ids.push(start);
-                ids.extend(tok.encode(&format!("{role}\n{}", m.content)));
+                ids.extend(tok.encode(&format!("system\n{}", m.content)));
+                ids.push(end);
+                ids.extend(tok.encode("\n"));
+            }
+            "user" => {
+                ids.push(start);
+                ids.extend(tok.encode("user\n"));
+                if !m.images.is_empty() && !img_counts.is_empty() {
+                    if let Some((vs, ve)) = vis_tokens {
+                        for _ in 0..m.images.len() {
+                            if let Some(&(n_tok, h)) = img_counts.get(img_cursor) {
+                                ids.push(vs);
+                                let span_start = ids.len();
+                                let h32 = (h ^ (h >> 32)) as u32;
+                                for k in 0..n_tok {
+                                    let key = 0x8000_0000u32 | ((h32 ^ (k as u32).wrapping_mul(0x9E37_79B9)) & 0x7FFF_FFFF);
+                                    ids.push(key);
+                                }
+                                slots.push(ImageSlot { start: span_start, len: n_tok, img_idx: img_cursor });
+                                ids.push(ve);
+                                img_cursor += 1;
+                            }
+                        }
+                    }
+                }
+                ids.extend(tok.encode(&m.content));
                 ids.push(end);
                 ids.extend(tok.encode("\n"));
             }
@@ -1200,7 +1255,7 @@ pub fn chat_prompt_full(tok: &Tokenizer, messages: &[ChatMessage], effort: Effor
         }
     }
     if !add_gen {
-        return Ok(ids);
+        return Ok((ids, slots));
     }
     ids.push(start);
     ids.extend(tok.encode("assistant\n"));
@@ -1235,7 +1290,7 @@ pub fn chat_prompt_full(tok: &Tokenizer, messages: &[ChatMessage], effort: Effor
             }
         }
     }
-    Ok(ids)
+    Ok((ids, slots))
 }
 
 #[cfg(test)]

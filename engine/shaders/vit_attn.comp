@@ -1,0 +1,136 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_basic : require
+
+layout(local_size_x = 128) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float v[]; };
+
+layout(push_constant) uniform P {
+    F32 qkv;
+    F32 out_buf;
+    uint n_pos;
+    uint dim;
+    uint hd;
+    float scale;
+} p;
+
+// BQ = 16 queries per workgroup, BK = 32 keys/values per tile (padded stride 129 avoids LDS bank conflicts)
+shared float sQ[16][128];
+shared float sKV[32][129];
+shared float sP[16][32];
+shared float s_m[16];
+shared float s_l[16];
+shared float s_alpha[16];
+
+void main() {
+    uint q0 = gl_WorkGroupID.x * 16u;
+    uint head = gl_WorkGroupID.y;
+    uint tid = gl_LocalInvocationID.x;
+    uint stride = 3u * p.dim;
+    uint h_off = head * p.hd;
+
+    if (tid < p.hd) {
+        for (uint r = 0u; r < 16u; r++) {
+            uint qt = q0 + r;
+            sQ[r][tid] = (qt < p.n_pos) ? p.qkv.v[qt * stride + h_off + tid] : 0.0;
+        }
+    }
+    if (tid < 16u) {
+        s_m[tid] = -1.0e30;
+        s_l[tid] = 0.0;
+    }
+    barrier();
+
+    float acc[16];
+    for (uint r = 0u; r < 16u; r++) acc[r] = 0.0;
+
+    uint q_row = tid >> 3;
+    uint k_grp = (tid & 7u) * 4u;
+
+    for (uint k0 = 0u; k0 < p.n_pos; k0 += 32u) {
+        if (tid < p.hd) {
+            uint k_col = p.dim + h_off + tid;
+            for (uint j = 0u; j < 32u; j++) {
+                uint kt = k0 + j;
+                sKV[j][tid] = (kt < p.n_pos) ? p.qkv.v[kt * stride + k_col] : 0.0;
+            }
+        }
+        barrier();
+
+        float s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
+        for (uint d = 0u; d < p.hd; d++) {
+            float qv = sQ[q_row][d];
+            s0 = fma(qv, sKV[k_grp + 0u][d], s0);
+            s1 = fma(qv, sKV[k_grp + 1u][d], s1);
+            s2 = fma(qv, sKV[k_grp + 2u][d], s2);
+            s3 = fma(qv, sKV[k_grp + 3u][d], s3);
+        }
+        s0 = (k0 + k_grp + 0u < p.n_pos) ? (s0 * p.scale) : -1.0e30;
+        s1 = (k0 + k_grp + 1u < p.n_pos) ? (s1 * p.scale) : -1.0e30;
+        s2 = (k0 + k_grp + 2u < p.n_pos) ? (s2 * p.scale) : -1.0e30;
+        s3 = (k0 + k_grp + 3u < p.n_pos) ? (s3 * p.scale) : -1.0e30;
+
+        float m_loc = max(max(s0, s1), max(s2, s3));
+        m_loc = max(m_loc, subgroupShuffleXor(m_loc, 4u));
+        m_loc = max(m_loc, subgroupShuffleXor(m_loc, 2u));
+        m_loc = max(m_loc, subgroupShuffleXor(m_loc, 1u));
+
+        float m_old = s_m[q_row];
+        float m_new = max(m_old, m_loc);
+        float alpha = exp(m_old - m_new);
+
+        float w0 = (k0 + k_grp + 0u < p.n_pos) ? exp(s0 - m_new) : 0.0;
+        float w1 = (k0 + k_grp + 1u < p.n_pos) ? exp(s1 - m_new) : 0.0;
+        float w2 = (k0 + k_grp + 2u < p.n_pos) ? exp(s2 - m_new) : 0.0;
+        float w3 = (k0 + k_grp + 3u < p.n_pos) ? exp(s3 - m_new) : 0.0;
+
+        sP[q_row][k_grp + 0u] = w0;
+        sP[q_row][k_grp + 1u] = w1;
+        sP[q_row][k_grp + 2u] = w2;
+        sP[q_row][k_grp + 3u] = w3;
+
+        float l_loc = (w0 + w1) + (w2 + w3);
+        l_loc += subgroupShuffleXor(l_loc, 4u);
+        l_loc += subgroupShuffleXor(l_loc, 2u);
+        l_loc += subgroupShuffleXor(l_loc, 1u);
+
+        if ((tid & 7u) == 0u) {
+            s_m[q_row] = m_new;
+            s_l[q_row] = s_l[q_row] * alpha + l_loc;
+            s_alpha[q_row] = alpha;
+        }
+        barrier();
+
+        if (tid < p.hd) {
+            uint v_col = 2u * p.dim + h_off + tid;
+            for (uint j = 0u; j < 32u; j++) {
+                uint kt = k0 + j;
+                sKV[j][tid] = (kt < p.n_pos) ? p.qkv.v[kt * stride + v_col] : 0.0;
+            }
+        }
+        barrier();
+
+        if (tid < p.hd) {
+            uint lim = min(32u, p.n_pos - k0);
+            for (uint r = 0u; r < 16u; r++) {
+                float a = acc[r] * s_alpha[r];
+                for (uint j = 0u; j < lim; j++) {
+                    a = fma(sP[r][j], sKV[j][tid], a);
+                }
+                acc[r] = a;
+            }
+        }
+        barrier();
+    }
+
+    if (tid < p.hd) {
+        for (uint r = 0u; r < 16u; r++) {
+            uint qt = q0 + r;
+            if (qt < p.n_pos) {
+                p.out_buf.v[qt * p.dim + h_off + tid] = acc[r] / max(s_l[r], 1.0e-30);
+            }
+        }
+    }
+}

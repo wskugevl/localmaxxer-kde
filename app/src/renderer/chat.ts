@@ -3840,7 +3840,13 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
       loadedCtx = m.context ?? 0;
       gpuOff = loadedId && typeof m.gpu_off === 'string' ? m.gpu_off : null;
       loading = false;
-      if (loadedId && !m.external) downloaded.add(loadedId);
+      if (loadedId && !m.external) {
+        downloaded.add(loadedId);
+        if (typeof m.vision === 'boolean') {
+          const mr = ctx.plan.models.find((x) => x.id === loadedId);
+          if (mr) mr.vision = m.vision;
+        }
+      }
       if (was !== loadedId) {
         send({ type: 'memory' });
         primedFor = '';
@@ -3848,6 +3854,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
         if (gpuOff) toast(`The graphics card is not used, so answers are slow: ${gpuOff}`);
         if (!loadedId && was) toast(m.reason === 'idle' ? 'Model turned off after being idle — memory released.' : 'Model off — memory released.');
       }
+      renderAttach();
       renderNav();
       renderControls();
       if (!tbMenu.classList.contains('hidden')) renderTbMenu();

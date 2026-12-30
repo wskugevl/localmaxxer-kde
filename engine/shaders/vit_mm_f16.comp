@@ -1,0 +1,115 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_control_flow_attributes : require
+
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32 { uint v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float v[]; };
+
+// flags: bit 0 = has_bias, bit 1 = gelu, bit 2 = add_residual, bit 3 = bf16_weights
+layout(push_constant) uniform P {
+    U32 w;
+    F32 x;
+    F32 bias;
+    F32 y;
+    uint cols;
+    uint rows;
+    uint n_tok;
+    uint flags;
+} p;
+
+shared float sw[64][17];
+shared float sx[64][17];
+
+float gelu_tanh(float v) {
+    float c = 0.7978845608028654 * (v + 0.044715 * v * v * v);
+    return 0.5 * v * (1.0 + tanh(clamp(c, -15.0, 15.0)));
+}
+
+void main() {
+    uint tx = gl_LocalInvocationID.x;
+    uint ty = gl_LocalInvocationID.y;
+    uint tid = ty * 16u + tx;
+    uint r0 = gl_WorkGroupID.x * 64u;
+    uint t0 = gl_WorkGroupID.y * 64u;
+    bool bf16 = (p.flags & 8u) != 0u;
+
+    float acc[4][4];
+    [[unroll]] for (uint i = 0u; i < 4u; i++) {
+        [[unroll]] for (uint j = 0u; j < 4u; j++) {
+            acc[i][j] = 0.0;
+        }
+    }
+
+    uint half_cols = p.cols >> 1;
+    for (uint k0 = 0u; k0 < p.cols; k0 += 16u) {
+        // 256 threads load 64x16 weights (2 floats per thread per iter = 2 iters)
+        [[unroll]] for (uint it = 0u; it < 2u; it++) {
+            uint idx = it * 256u + tid; // 0..511 -> 64 rows x 8 pairs
+            uint lr = idx >> 3;
+            uint lp = idx & 7u;
+            uint gr = r0 + lr;
+            uint gk = k0 + lp * 2u;
+            vec2 wv = vec2(0.0);
+            if (gr < p.rows && gk + 1u < p.cols) {
+                uint packed = p.w.v[gr * half_cols + (gk >> 1)];
+                if (bf16) {
+                    wv = vec2(uintBitsToFloat((packed & 0xFFFFu) << 16u), uintBitsToFloat(packed & 0xFFFF0000u));
+                } else {
+                    wv = unpackHalf2x16(packed);
+                }
+            }
+            sw[lr][lp * 2u] = wv.x;
+            sw[lr][lp * 2u + 1u] = wv.y;
+        }
+        // 256 threads load 64x16 activations (4 floats per thread)
+        [[unroll]] for (uint it = 0u; it < 4u; it++) {
+            uint idx = it * 256u + tid; // 0..1023 -> 64 toks x 16 cols
+            uint lt = idx >> 4;
+            uint lk = idx & 15u;
+            uint gt = t0 + lt;
+            uint gk = k0 + lk;
+            sx[lt][lk] = (gt < p.n_tok && gk < p.cols) ? p.x.v[gt * p.cols + gk] : 0.0;
+        }
+        barrier();
+
+        uint rb = ty * 4u;
+        uint tb = tx * 4u;
+        [[unroll]] for (uint k = 0u; k < 16u; k++) {
+            float w0 = sw[rb + 0u][k];
+            float w1 = sw[rb + 1u][k];
+            float w2 = sw[rb + 2u][k];
+            float w3 = sw[rb + 3u][k];
+            float x0 = sx[tb + 0u][k];
+            float x1 = sx[tb + 1u][k];
+            float x2 = sx[tb + 2u][k];
+            float x3 = sx[tb + 3u][k];
+            acc[0][0] = fma(w0, x0, acc[0][0]); acc[0][1] = fma(w0, x1, acc[0][1]); acc[0][2] = fma(w0, x2, acc[0][2]); acc[0][3] = fma(w0, x3, acc[0][3]);
+            acc[1][0] = fma(w1, x0, acc[1][0]); acc[1][1] = fma(w1, x1, acc[1][1]); acc[1][2] = fma(w1, x2, acc[1][2]); acc[1][3] = fma(w1, x3, acc[1][3]);
+            acc[2][0] = fma(w2, x0, acc[2][0]); acc[2][1] = fma(w2, x1, acc[2][1]); acc[2][2] = fma(w2, x2, acc[2][2]); acc[2][3] = fma(w2, x3, acc[2][3]);
+            acc[3][0] = fma(w3, x0, acc[3][0]); acc[3][1] = fma(w3, x1, acc[3][1]); acc[3][2] = fma(w3, x2, acc[3][2]); acc[3][3] = fma(w3, x3, acc[3][3]);
+        }
+        barrier();
+    }
+
+    bool has_bias = (p.flags & 1u) != 0u;
+    bool do_gelu = (p.flags & 2u) != 0u;
+    bool add_res = (p.flags & 4u) != 0u;
+    uint rb = r0 + ty * 4u;
+    uint tb = t0 + tx * 4u;
+    [[unroll]] for (uint i = 0u; i < 4u; i++) {
+        uint gr = rb + i;
+        if (gr >= p.rows) continue;
+        float bv = has_bias ? p.bias.v[gr] : 0.0;
+        [[unroll]] for (uint j = 0u; j < 4u; j++) {
+            uint gt = tb + j;
+            if (gt >= p.n_tok) continue;
+            float val = acc[i][j] + bv;
+            if (do_gelu) val = gelu_tanh(val);
+            uint oidx = gt * p.rows + gr;
+            if (add_res) p.y.v[oidx] += val;
+            else p.y.v[oidx] = val;
+        }
+    }
+}

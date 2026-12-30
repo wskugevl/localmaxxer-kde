@@ -390,6 +390,7 @@ pub fn recommend(hw: &HwReport, bench: Option<&BenchReport>) -> Json {
                 .set("available_in", m.phase)
                 .set("mtp", m.has_mtp)
                 .set("turbo", m.arch == crate::deepseek::ARCH || crate::runtime::drafter_dir(m.id).is_some())
+                .set("vision", crate::runtime::mmproj_path(m.id).is_some())
                 .set("arch", m.arch)
                 .set("runs", m.arch == crate::deepseek::ARCH || crate::model::SUPPORTED.contains(&m.arch))
             .set("tools", matches!(m.arch, "qwen4exp" | "qwen35moe" | "qwen3moe" | "lfm2moe" | "deepseek41"))

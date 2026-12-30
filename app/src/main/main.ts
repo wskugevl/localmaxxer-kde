@@ -11,6 +11,7 @@ import { Downloads, VariantSpec } from './downloads';
 import { GgufProbe, headerFile, hubSearch, probeGguf, quantVariants, repoListing } from './hub';
 import { EngineProcess } from './engine';
 import { ExternalBackend, ExternalBackendCfg } from './externalBackend';
+import { prepareLocalGenerateImages } from './localVision';
 import { PcOverlay } from './pcOverlay';
 import { Skills } from './skills';
 import { Vault, WipeJob, runPendingWipe, scheduleWipe, validPin } from './vault';
@@ -829,12 +830,15 @@ ipcMain.handle('lmx:videoPrefs', (e, p: unknown) => {
         return externalBackend.handleMessage(msg as Record<string, unknown>);
       }
       if (type === 'generate') {
-        const g = msg as { id?: unknown; agent?: { pc?: unknown } };
+        const envMaxPx = Number(process.env.LMX_VISION_MAX_PIXELS);
+        const prepared = prepareLocalGenerateImages(msg as Record<string, unknown>, nativeImage, Number.isFinite(envMaxPx) && envMaxPx > 0 ? envMaxPx : undefined);
+        const g = prepared as { id?: unknown; agent?: { pc?: unknown } };
         if (g.agent?.pc === true && typeof g.id === 'string') {
-          const ok = engine?.send(msg) ?? false;
+          const ok = engine?.send(prepared) ?? false;
           if (ok) pcOverlay.start(g.id);
           return ok;
         }
+        return engine?.send(prepared) ?? false;
       }
       if (type === 'tool_answer') pcOverlay.answered((msg as { id?: unknown }).id);
       if (type === 'load' || type === 'image' || type === 'image_load') engineLoading = true;

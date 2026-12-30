@@ -26,6 +26,14 @@ const RELAYS: u32 = 512;
 const SHIPS: u32 = 64;
 pub const MANY: usize = 6;
 
+pub struct TempBuf {
+    pub addr: u64,
+    pub buf: vk::Buffer,
+    mem: vk::DeviceMemory,
+    pub ptr: *mut u8,
+    vram_bytes: u64,
+}
+
 pub struct Gpu {
     pub dev: ash::Device,
     queue: vk::Queue,
@@ -426,6 +434,10 @@ impl Gpu {
             ("t_ce", T_CE),
             ("t_adam", T_ADAM),
             ("t_sumsq", T_SUMSQ),
+            ("vit_ln", VIT_LN),
+            ("vit_mm_f16", VIT_MM_F16),
+            ("vit_rope2d", VIT_ROPE2D),
+            ("vit_attn", VIT_ATTN),
         ] {
             g.lazy_spv.insert(n, spv);
         }
@@ -699,6 +711,29 @@ impl Gpu {
         let out = (b.addr, b.buf);
         self.owned.push(b);
         Ok(out)
+    }
+
+    pub fn alloc_temp(&mut self, size: u64) -> Result<TempBuf, String> {
+        let before = self.vram_used;
+        let b = self.alloc_raw(size.max(256), Mem::Device)?;
+        let used = self.vram_used - before;
+        Ok(TempBuf { addr: b.addr, buf: b.buf, mem: b.mem, ptr: b.ptr, vram_bytes: used })
+    }
+
+    pub fn alloc_temp_readback(&mut self, size: u64) -> Result<TempBuf, String> {
+        let b = self.alloc_raw(size.max(256), Mem::Readback)?;
+        Ok(TempBuf { addr: b.addr, buf: b.buf, mem: b.mem, ptr: b.ptr, vram_bytes: 0 })
+    }
+
+    pub fn free_temp(&mut self, tb: TempBuf) {
+        unsafe {
+            if !tb.ptr.is_null() {
+                self.dev.unmap_memory(tb.mem);
+            }
+            self.dev.destroy_buffer(tb.buf, None);
+            self.dev.free_memory(tb.mem, None);
+        }
+        self.vram_used = self.vram_used.saturating_sub(tb.vram_bytes);
     }
 
     pub fn host_buffer(&mut self, size: u64) -> Result<(u64, vk::Buffer, *mut u8), String> {

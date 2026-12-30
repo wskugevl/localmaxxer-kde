@@ -72,6 +72,7 @@ impl B {
 #[derive(Clone)]
 pub struct GSession {
     pub pos: usize,
+    pub rope_pos: usize,
     h1: u32,
     h2: u32,
 }
@@ -1015,6 +1016,7 @@ impl GpuModel {
         }
         self.g.flush_stage()?;
         s.pos = pos;
+        s.rope_pos = pos;
         s.h1 = w(1);
         s.h2 = w(2);
         Ok(s)
@@ -1028,7 +1030,7 @@ impl GpuModel {
         self.release_kv();
         self.reset()?;
         let e = self.cpu.cfg.ple_eos;
-        Ok(GSession { pos: 0, h1: e, h2: e })
+        Ok(GSession { pos: 0, rope_pos: 0, h1: e, h2: e })
     }
 
     fn reset(&mut self) -> Result<(), String> {
@@ -1787,6 +1789,7 @@ impl GpuModel {
         }
         self.g.submit_wait()?;
         sess.pos = before.pos + 1;
+        sess.rope_pos = before.rope_pos + 1;
         sess.h2 = before.h1;
         sess.h1 = first;
         Ok(())
@@ -1831,6 +1834,7 @@ impl GpuModel {
         }
         self.g.barrier();
         sess.pos = before.pos + k + 1;
+        sess.rope_pos = before.rope_pos + k + 1;
         let (mut h1, mut h2) = (before.h1, before.h2);
         for &t in &toks[..=k] {
             h2 = h1;
@@ -3517,6 +3521,7 @@ impl GpuModel {
             return Err(format!("batch of {n} tokens is out of range"));
         }
         let pos0 = sess.pos;
+        let rope_pos0 = sess.rope_pos;
         if pos0 + n > self.max_t {
             return Err(format!("context limit of {} tokens reached", self.max_t));
         }
@@ -3525,7 +3530,7 @@ impl GpuModel {
             return self.forward_pipe(sess, toks, want_logits);
         }
         let defer = n <= ZT && self.zs_live() && (n == 1 || std::env::var("LMX_NOZSN").is_err()) && self.cpu.cfg.ple_layer.is_some() && self.may_defer() && std::env::var("LMX_NODEFER").is_err();
-        self.prologue_ex(toks, pos0, sess.h1, sess.h2, defer);
+        self.prologue_ex(toks, pos0, rope_pos0, sess.h1, sess.h2, defer, None);
         self.defer_ple = defer;
         if defer {
             let mut buf = [0u32; ZT];
@@ -3536,38 +3541,108 @@ impl GpuModel {
         self.forward_layers(sess, toks, want_logits, x)
     }
 
-    fn prologue(&mut self, toks: &[u32], pos0: usize, h1: u32, h2: u32) {
-        self.prologue_ex(toks, pos0, h1, h2, false);
+    pub fn encode_image(&mut self, enc: &crate::vision::VisionEncoder, rgb: &[u8], w: usize, h: usize) -> Result<crate::vision::EncodedImage, String> {
+        enc.encode_rgb_gpu(&mut self.g, rgb, w, h)
     }
 
-    fn prologue_ex(&mut self, toks: &[u32], pos0: usize, h1: u32, h2: u32, defer_ple: bool) {
+    pub fn forward_image(&mut self, sess: &mut GSession, img: &crate::vision::EncodedImage, img_tok: u32, want_logits: bool) -> Result<Option<Vec<f32>>, String> {
+        let total = img.n_tokens();
+        if total == 0 {
+            return Ok(None);
+        }
+        if sess.pos + total > self.max_t {
+            return Err(format!("context limit of {} tokens reached", self.max_t));
+        }
+        let rp0 = sess.rope_pos;
+        let dm_h = self.dm.h;
+        if img.emb.len() != total * dm_h {
+            return Err(format!("image embedding size mismatch: got {}, expected {}", img.emb.len(), total * dm_h));
+        }
+        let pos3d: Vec<(usize, usize, usize)> = (0..total).map(|k| (rp0, rp0 + k / img.nx, rp0 + k % img.nx)).collect();
+        let mut at = 0usize;
+        let mut last_out = None;
+        while at < total {
+            let chunk = (total - at).min(NB);
+            let is_last = at + chunk == total;
+            let pos0 = sess.pos;
+            self.ensure_kv(pos0 + chunk)?;
+            let toks = vec![img_tok; chunk];
+            let emb_slice = &img.emb[at * dm_h..(at + chunk) * dm_h];
+            let p3_slice = &pos3d[at..at + chunk];
+            self.prologue_ex(&toks, pos0, rp0, sess.h1, sess.h2, false, Some((emb_slice, p3_slice)));
+            self.defer_ple = false;
+            let x = self.s("x");
+            last_out = self.forward_layers(sess, &toks, want_logits && is_last, x)?;
+            at += chunk;
+        }
+        sess.rope_pos = rp0 + img.n_pos();
+        Ok(last_out)
+    }
+
+    fn prologue(&mut self, toks: &[u32], pos0: usize, rope_pos0: usize, h1: u32, h2: u32) {
+        self.prologue_ex(toks, pos0, rope_pos0, h1, h2, false, None);
+    }
+
+    fn prologue_ex(&mut self, toks: &[u32], pos0: usize, rope_pos0: usize, h1: u32, h2: u32, defer_ple: bool, img: Option<(&[f32], &[(usize, usize, usize)])>) {
         let cpu = Arc::clone(&self.cpu);
         let c = &cpu.cfg;
         let dm = self.dm;
         let ho = self.ho;
         let n = toks.len();
         let th = Instant::now();
-        cpu.prefetch_embed(toks);
-        for (t, &tok) in toks.iter().enumerate() {
-            let emb = cpu.embed(tok);
-            for k in 0..dm.s {
-                self.put_host(ho.emb + t * dm.r + k * dm.h, &emb);
+        if let Some((embs, _)) = img {
+            for t in 0..n {
+                let emb = &embs[t * dm.h..(t + 1) * dm.h];
+                for k in 0..dm.s {
+                    self.put_host(ho.emb + t * dm.r + k * dm.h, emb);
+                }
+            }
+        } else {
+            cpu.prefetch_embed(toks);
+            for (t, &tok) in toks.iter().enumerate() {
+                let emb = cpu.embed(tok);
+                for k in 0..dm.s {
+                    self.put_host(ho.emb + t * dm.r + k * dm.h, &emb);
+                }
             }
         }
         let half = c.rope_freqs.len();
         let hs = c.rope_freqs_swa.len();
+        let [_, s1, s2] = c.mrope_sections;
         let mut rope = vec![0f32; n * dm.rd];
         for t in 0..n {
-            for i in 0..half {
-                let freq = c.rope_freqs[i];
-                let (sn, cs) = ((pos0 + t) as f64 * freq).sin_cos();
-                rope[t * dm.rd + i] = cs as f32 * c.rope_scale;
-                rope[t * dm.rd + half + i] = sn as f32 * c.rope_scale;
-            }
-            for i in 0..hs {
-                let (sn, cs) = ((pos0 + t) as f64 * c.rope_freqs_swa[i]).sin_cos();
-                rope[t * dm.rd + 2 * half + i] = cs as f32;
-                rope[t * dm.rd + 2 * half + hs + i] = sn as f32;
+            if let Some((_, p3)) = img {
+                let (pt, py, px) = p3[t];
+                for i in 0..half {
+                    let p = if s1 > 0 && i % 3 == 1 && i < 3 * s1 {
+                        py
+                    } else if s2 > 0 && i % 3 == 2 && i < 3 * s2 {
+                        px
+                    } else {
+                        pt
+                    };
+                    let (sn, cs) = (p as f64 * c.rope_freqs[i]).sin_cos();
+                    rope[t * dm.rd + i] = cs as f32 * c.rope_scale;
+                    rope[t * dm.rd + half + i] = sn as f32 * c.rope_scale;
+                }
+                for i in 0..hs {
+                    let (sn, cs) = (pt as f64 * c.rope_freqs_swa[i]).sin_cos();
+                    rope[t * dm.rd + 2 * half + i] = cs as f32;
+                    rope[t * dm.rd + 2 * half + hs + i] = sn as f32;
+                }
+            } else {
+                let rp = rope_pos0 + t;
+                for i in 0..half {
+                    let freq = c.rope_freqs[i];
+                    let (sn, cs) = (rp as f64 * freq).sin_cos();
+                    rope[t * dm.rd + i] = cs as f32 * c.rope_scale;
+                    rope[t * dm.rd + half + i] = sn as f32 * c.rope_scale;
+                }
+                for i in 0..hs {
+                    let (sn, cs) = (rp as f64 * c.rope_freqs_swa[i]).sin_cos();
+                    rope[t * dm.rd + 2 * half + i] = cs as f32;
+                    rope[t * dm.rd + 2 * half + hs + i] = sn as f32;
+                }
             }
         }
         self.put_host(ho.rope, &rope);
@@ -3723,6 +3798,7 @@ impl GpuModel {
         let na = n / 2;
         let (ta, tb) = (&toks[..na], &toks[na..]);
         let pos0 = sess.pos;
+        let rope_pos0 = sess.rope_pos;
         let (h1a, h2a) = (sess.h1, sess.h2);
         let (mut h1b, mut h2b) = (h1a, h2a);
         for &t in ta {
@@ -3738,7 +3814,7 @@ impl GpuModel {
                 self.g.barrier();
             }
         }
-        self.prologue(ta, pos0, h1a, h2a);
+        self.prologue(ta, pos0, rope_pos0, h1a, h2a);
         self.tap_row = 0;
         let mut al_a = self.layer_pre(0, pos0, na, false);
         self.layer_readout(na);
@@ -3747,7 +3823,7 @@ impl GpuModel {
         self.swap_bank();
         bank_swapped = !bank_swapped;
         self.g.barrier();
-        self.prologue(tb, pos0 + na, h1b, h2b);
+        self.prologue(tb, pos0 + na, rope_pos0 + na, h1b, h2b);
         self.tap_row = na;
         let mut al_b = self.layer_pre(0, pos0 + na, tb.len(), false);
         self.layer_readout(tb.len());
@@ -3816,6 +3892,7 @@ impl GpuModel {
             sess.h1 = tok;
         }
         sess.pos += n;
+        sess.rope_pos += n;
         if !want_logits {
             return Ok(None);
         }
@@ -3839,7 +3916,7 @@ impl GpuModel {
         let dm = self.dm;
         let n = toks.len();
         let pos0 = sess.pos;
-        let before = (sess.pos, sess.h1, sess.h2);
+        let before = (sess.pos, sess.rope_pos, sess.h1, sess.h2);
         let zs = n <= ZT && self.zs_live() && (n == 1 || std::env::var("LMX_NOZSN").is_err());
         let mut guarded = false;
         let relayed = zs && self.relayed();
@@ -3939,6 +4016,7 @@ impl GpuModel {
             sess.h1 = tok;
         }
         sess.pos += n;
+        sess.rope_pos += n;
         if !want_logits {
             if zs {
                 if let Err(e) = self.g.submit() {
@@ -4002,7 +4080,7 @@ impl GpuModel {
         self.zs.as_ref().map(|z| unsafe { std::ptr::read_volatile((z.mail.2 as *const u32).add(ZS_DOOM)) } == z.seq).unwrap_or(false)
     }
 
-    fn zs_recover(&mut self, sess: &mut GSession, before: (usize, u32, u32), guarded: bool) -> Result<bool, String> {
+    fn zs_recover(&mut self, sess: &mut GSession, before: (usize, usize, u32, u32), guarded: bool) -> Result<bool, String> {
         let Some(z) = self.zs.as_mut() else {
             return Ok(false);
         };
@@ -4022,8 +4100,9 @@ impl GpuModel {
         }
         self.g.submit_wait()?;
         sess.pos = before.0;
-        sess.h1 = before.1;
-        sess.h2 = before.2;
+        sess.rope_pos = before.1;
+        sess.h1 = before.2;
+        sess.h2 = before.3;
         Ok(true)
     }
 

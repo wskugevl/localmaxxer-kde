@@ -1,0 +1,45 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+
+layout(local_size_x = 64) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer I32 { int v[]; };
+
+layout(push_constant) uniform P {
+    F32 qkv;
+    I32 pos;
+    uint dim;
+    uint hd;
+    float freq_base;
+} p;
+
+void main() {
+    uint tok = gl_WorkGroupID.x;
+    uint head = gl_WorkGroupID.y;
+    uint tid = gl_LocalInvocationID.x;
+    uint half_d = p.hd >> 1;
+    if (tid >= half_d) return;
+
+    uint q_dim = p.hd >> 2;
+    int py = p.pos.v[2u * tok];
+    int px = p.pos.v[2u * tok + 1u];
+    uint p0 = tid < q_dim ? tid : (tid - q_dim);
+    float coord = float(tid < q_dim ? py : px);
+    float angle = coord * pow(p.freq_base, -float(p0) / float(q_dim));
+    float c = cos(angle);
+    float s = sin(angle);
+
+    uint base_q = tok * (3u * p.dim) + head * p.hd;
+    uint base_k = base_q + p.dim;
+
+    float q0 = p.qkv.v[base_q + tid];
+    float q1 = p.qkv.v[base_q + tid + half_d];
+    p.qkv.v[base_q + tid] = q0 * c - q1 * s;
+    p.qkv.v[base_q + tid + half_d] = q0 * s + q1 * c;
+
+    float k0 = p.qkv.v[base_k + tid];
+    float k1 = p.qkv.v[base_k + tid + half_d];
+    p.qkv.v[base_k + tid] = k0 * c - k1 * s;
+    p.qkv.v[base_k + tid + half_d] = k0 * s + k1 * c;
+}

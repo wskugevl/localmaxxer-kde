@@ -111,6 +111,8 @@ pub struct Config {
     pub gemma: bool,
     pub head_dims: Vec<usize>,
     pub rope_freqs_swa: Vec<f64>,
+    pub mrope_sections: [usize; 3],
+    pub image_token_id: Option<u32>,
     pub softcap: f32,
     pub embed_scale: f32,
 }
@@ -462,6 +464,15 @@ impl Model {
             gemma: a == "gemma4",
             head_dims,
             rope_freqs_swa,
+            mrope_sections: {
+                let s = meta_arr_u64(meta, &format!("{a}.rope.dimension_sections"));
+                [
+                    s.first().copied().unwrap_or(0) as usize,
+                    s.get(1).copied().unwrap_or(0) as usize,
+                    s.get(2).copied().unwrap_or(0) as usize,
+                ]
+            },
+            image_token_id: meta.get(&format!("{a}.ple.image_token_id")).and_then(|v| v.as_u64()).map(|v| v as u32),
             softcap: meta.get(&format!("{a}.final_logit_softcapping")).and_then(|v| v.as_f64()).unwrap_or(0.0) as f32,
             embed_scale: if a == "gemma4" { bf16_round((hidden as f32).sqrt()) } else { 1.0 },
         };
