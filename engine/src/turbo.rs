@@ -139,15 +139,16 @@ impl Drafter {
                 continue;
             }
             if shape.len() == 2 && !name.ends_with("base_kernel") {
-                let gw = gpu::upload_weight_q8(g, ty, shape[0], shape[1], shape[1] * es, data)?;
+                let gw = gpu::upload_weight_q8_staged(g, ty, shape[0], shape[1], shape[1] * es, data)?;
                 w.insert(name.clone(), gw);
             } else {
                 let f: Vec<u8> = (0..count).flat_map(|i| val(i).to_le_bytes()).collect();
                 let (addr, buf, off) = g.arena_alloc(f.len() as u64)?;
-                g.upload(buf, off, &f)?;
+                g.stage_upload(buf, off, &f)?;
                 v.insert(name.clone(), addr);
             }
         }
+        g.flush_stage()?;
         let sel = pred != usize::MAX && succ != usize::MAX;
         let conv = v.contains_key("layers.0.attention_conv.base_kernel");
         if !conv && mask_emb.is_none() {

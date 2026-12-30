@@ -41,6 +41,22 @@ struct Later {
     mask: u32,
 }
 
+struct ZsPump {
+    l: usize,
+    later: std::collections::VecDeque<Later>,
+    ms: Vec<f32>,
+    picked: Vec<usize>,
+    tok_miss: [bool; ZT],
+    n: usize,
+    doomed: bool,
+}
+
+impl ZsPump {
+    fn new(n: usize, h: usize, nu: usize) -> Self {
+        Self { l: 0, later: std::collections::VecDeque::new(), ms: vec![0f32; n * h], picked: Vec::with_capacity(n * nu), tok_miss: [false; ZT], n, doomed: false }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct B {
     a: u64,
@@ -152,6 +168,7 @@ pub struct GpuModel {
     exp_sizes: Vec<[usize; 3]>,
     exp_kind: Vec<[u32; 3]>,
     moe_x: Vec<bool>,
+    moe_q: Vec<bool>,
     grid: u64,
     pub hits: u64,
     pub misses: u64,
@@ -250,6 +267,55 @@ fn pack_gu(kg: u32, ku: u32) -> u32 {
     if kg == ku { kg } else { kg | (ku << 16) }
 }
 
+fn tuning_cache_path() -> Option<std::path::PathBuf> {
+    if std::env::var("LMX_NOTUNE_CACHE").is_ok() {
+        return None;
+    }
+    gpu::cache_dir().map(|d| d.join("tuning-cache.txt"))
+}
+
+fn tuning_get(key: &str) -> Option<String> {
+    let path = tuning_cache_path()?;
+    let txt = std::fs::read_to_string(path).ok()?;
+    for line in txt.lines() {
+        if let Some((k, v)) = line.split_once('=') {
+            if k == key {
+                return Some(v.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn tuning_put(key: &str, val: &str) {
+    let Some(path) = tuning_cache_path() else { return };
+    let mut entries: Vec<(String, String)> = std::fs::read_to_string(&path)
+        .ok()
+        .map(|txt| {
+            txt.lines()
+                .filter_map(|l| l.split_once('='))
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect()
+        })
+        .unwrap_or_default();
+    if let Some(e) = entries.iter_mut().find(|(k, _)| k == key) {
+        if e.1 == val {
+            return;
+        }
+        e.1 = val.to_string();
+    } else {
+        entries.push((key.to_string(), val.to_string()));
+    }
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let body: String = entries.iter().map(|(k, v)| format!("{k}={v}\n")).collect();
+    let tmp = path.with_extension("txt.tmp");
+    if std::fs::write(&tmp, body).is_ok() {
+        let _ = std::fs::rename(&tmp, &path);
+    }
+}
+
 impl GpuModel {
     pub fn load(cpu: Arc<Model>, gpu_index: usize, max_t: usize, vram_budget: u64, draft: bool) -> Result<GpuModel, String> {
         if cpu.cfg.gemma && std::env::var("LMX_GEMMA_GPU").is_err() {
@@ -276,21 +342,21 @@ impl GpuModel {
                 let v = wt.to_vec();
                 let bytes: Vec<u8> = v.iter().flat_map(|f| f.to_le_bytes()).collect();
                 let (addr, buf, off) = g.arena_alloc(bytes.len() as u64)?;
-                g.upload(buf, off, &bytes)?;
+                g.stage_upload(buf, off, &bytes)?;
                 GpuWeight { kind: "mv_f32", qs: addr, sc: 0, rows: wt.rows, cols: wt.cols }
             } else if name.ends_with("attn_k_b.weight") || name.ends_with("attn_v_b.weight") {
-                gpu::upload_weight_q8(&mut g, wt.ty, wt.rows, wt.cols, wt.row_bytes(), wt.bytes())?
+                gpu::upload_weight_q8_staged(&mut g, wt.ty, wt.rows, wt.cols, wt.row_bytes(), wt.bytes())?
             } else if wt.cols % 32 == 0 && ((wt.ty == 30 && side8 >= 1) || (wt.ty == 0 && side8 >= 2)) {
-                gpu::upload_weight_q8(&mut g, wt.ty, wt.rows, wt.cols, wt.row_bytes(), wt.bytes())?
+                gpu::upload_weight_q8_staged(&mut g, wt.ty, wt.rows, wt.cols, wt.row_bytes(), wt.bytes())?
             } else {
-                gpu::upload_weight(&mut g, wt.ty, wt.rows, wt.cols, wt.row_bytes(), wt.bytes())?
+                gpu::upload_weight_staged(&mut g, wt.ty, wt.rows, wt.cols, wt.row_bytes(), wt.bytes())?
             };
             w.insert(name.clone(), gw);
             cpu.release_mapped(wt);
         }
         if !w.contains_key("output.weight") {
             let (_, wt) = cpu.weights().find(|(n, _)| *n == "token_embd.weight").ok_or("model has no output head")?;
-            let gw = gpu::upload_weight(&mut g, wt.ty, wt.rows, wt.cols, wt.row_bytes(), wt.bytes())?;
+            let gw = gpu::upload_weight_staged(&mut g, wt.ty, wt.rows, wt.cols, wt.row_bytes(), wt.bytes())?;
             w.insert("output.weight".to_string(), gw);
         }
         if !w.contains_key("output_norm.weight") {
@@ -318,7 +384,7 @@ impl GpuModel {
                 if let Some((_, sw)) = cpu.weights().find(|(n, _)| **n == format!("blk.{l}.ffn_gate_inp.scale")) {
                     let bytes: Vec<u8> = sw.to_vec().iter().flat_map(|v| (v * inv).to_le_bytes()).collect();
                     let (addr, buf, off) = g.arena_alloc(bytes.len() as u64)?;
-                    g.upload(buf, off, &bytes)?;
+                    g.stage_upload(buf, off, &bytes)?;
                     w.insert(format!("blk.{l}.router_norm"), GpuWeight { kind: "mv_f32", qs: addr, sc: 0, rows: 1, cols: c.hidden });
                 }
             }
@@ -332,7 +398,7 @@ impl GpuModel {
         let bias_bytes: Vec<u8> = bias_all.iter().flat_map(|f| f.to_le_bytes()).collect();
         let (rbias, rbuf, roff) = g.arena_alloc(bias_bytes.len().max(4) as u64)?;
         if !bias_bytes.is_empty() {
-            g.upload(rbuf, roff, &bias_bytes)?;
+            g.stage_upload(rbuf, roff, &bias_bytes)?;
         }
         let mut eb: Vec<u8> = Vec::new();
         if c.oai {
@@ -347,7 +413,7 @@ impl GpuModel {
         }
         let (ebias, ebuf, eoff) = g.arena_alloc(eb.len().max(4) as u64)?;
         if !eb.is_empty() {
-            g.upload(ebuf, eoff, &eb)?;
+            g.stage_upload(ebuf, eoff, &eb)?;
         }
         let route_mode = (c.sigmoid_gate as u32) | if has_bias { 2 } else { 0 } | if c.sigmoid_gate && !c.norm_topk { 4 } else { 0 } | if has_rbias && !has_bias && !has_escale { 8 } else { 0 } | if has_escale { 16 } else { 0 };
         let dm = Dims {
@@ -637,7 +703,8 @@ impl GpuModel {
         }
         let gbytes: Vec<u8> = gt.iter().flat_map(|v| v.to_le_bytes()).collect();
         let (grid, gbuf, goff) = g.arena_alloc(gbytes.len() as u64)?;
-        g.upload(gbuf, goff, &gbytes)?;
+        g.stage_upload(gbuf, goff, &gbytes)?;
+        g.flush_stage()?;
         let layer_size: Vec<u64> = exp_sizes.iter().map(|s| (s.iter().sum::<usize>() as u64 + 255) & !255).collect();
         let mut class_size = layer_size.clone();
         class_size.sort_unstable();
@@ -729,6 +796,7 @@ impl GpuModel {
             exp_sizes,
             exp_kind,
             moe_x: Vec::new(),
+            moe_q: Vec::new(),
             grid,
             hits: 0,
             misses: 0,
@@ -942,11 +1010,10 @@ impl GpuModel {
         }
         let mut at = 12;
         for (b, off, n) in list {
-            self.g.upload(b, off, &data[at..at + n as usize])?;
+            self.g.stage_upload(b, off, &data[at..at + n as usize])?;
             at += n as usize;
         }
-        self.g.barrier();
-        self.g.submit_wait()?;
+        self.g.flush_stage()?;
         s.pos = pos;
         s.h1 = w(1);
         s.h2 = w(2);
@@ -1020,6 +1087,11 @@ impl GpuModel {
         if head.kind != "mv_q8" || rows < 2048 || cols > 4096 {
             return Ok(());
         }
+        let ckey = format!("head|{}|{}x{}", self.g.cache_key, rows, cols);
+        if let Some(v) = tuning_get(&ckey).and_then(|s| s.parse::<u8>().ok()) {
+            gpu::MVX.store(v != 0, Relaxed);
+            return Ok(());
+        }
         let xb: Vec<u8> = (0..cols).flat_map(|i| (((i % 11) as f32 - 5.0) * 0.03).to_le_bytes()).collect();
         let (xa, xbuf) = self.g.buffer((cols * 4) as u64)?;
         self.g.upload(xbuf, 0, &xb)?;
@@ -1041,6 +1113,7 @@ impl GpuModel {
         }
         let on = best[1] < best[0];
         gpu::MVX.store(on, Relaxed);
+        tuning_put(&ckey, if on { "1" } else { "0" });
         eprintln!("dense kernels: {} ({:.3} ms new, {:.3} ms old for the output head)", if on { "new" } else { "old" }, best[1] * 1e3, best[0] * 1e3);
         Ok(())
     }
@@ -1058,14 +1131,40 @@ impl GpuModel {
                 Some("old") => false,
                 Some("new") => true,
                 _ => {
-                    let (to, tx) = self.time_moe(l, h, ff, nu)?;
-                    eprintln!("expert kernels for types {k:?}: {} ({:.3} ms new, {:.3} ms old per layer)", if tx < to { "new" } else { "old" }, tx * 1e3, to * 1e3);
-                    tx < to
+                    let ckey = format!("moe|{}|{h}x{ff}x{nu}|{}_{}_{}", self.g.cache_key, k[0], k[1], k[2]);
+                    if let Some(v) = tuning_get(&ckey).and_then(|s| s.parse::<u8>().ok()) {
+                        v != 0
+                    } else {
+                        let (to, tx) = self.time_moe(l, h, ff, nu)?;
+                        let use_new = tx < to;
+                        tuning_put(&ckey, if use_new { "1" } else { "0" });
+                        eprintln!("expert kernels for types {k:?}: {} ({:.3} ms new, {:.3} ms old per layer)", if use_new { "new" } else { "old" }, tx * 1e3, to * 1e3);
+                        use_new
+                    }
                 }
             };
             pick.insert(k, x);
         }
         self.moe_x = self.exp_kind.iter().map(|k| *pick.get(k).unwrap_or(&false)).collect();
+        let act = self.act_mode();
+        let mut qmap: HashMap<[u32; 3], bool> = HashMap::new();
+        let mut any_q = false;
+        if h <= 3072 && h % 32 == 0 && ff % 32 == 0 {
+            for &k in &self.exp_kind {
+                if k == [0, 0, 0] || qmap.contains_key(&k) {
+                    continue;
+                }
+                let ok = self.g.ensure_moe_q(k[0], k[1], k[2], act);
+                if ok {
+                    any_q = true;
+                }
+                qmap.insert(k, ok);
+            }
+        }
+        if any_q {
+            self.g.save_pipeline_cache();
+        }
+        self.moe_q = self.exp_kind.iter().zip(&self.moe_x).map(|(k, &x)| x && *qmap.get(k).unwrap_or(&false)).collect();
         Ok(())
     }
 
@@ -1547,15 +1646,22 @@ impl GpuModel {
         self.g.copy(self.hin.1, (ho.meta * 4) as u64, meta.b, 0, (tab.len() * 4) as u64);
         self.g.barrier();
         let x = self.moe_x.get(l).copied().unwrap_or(false);
+        let q = self.moe_q.get(l).copied().unwrap_or(false);
         let p = Push::new().addr(meta.a).addr(m).addr(hh.a).addr(meta.a).u32(h as u32).u32(ff as u32).u32(0).addr(self.grid).u32(kgu).addr(ext.0).u32(ext.1).u32(ext.2);
-        if x {
+        if q {
+            self.g.form("moe1_gux_q", kg as usize, ku, &p, ff.div_ceil(16) as u32, hits.len() as u32);
+        } else if x {
             self.g.dispatch2("moe1_gux", &p, ff.div_ceil(8) as u32, hits.len() as u32);
         } else {
             self.g.dispatch2("moe1_gu", &p, ff as u32, hits.len() as u32);
         }
         self.g.barrier();
         let p = Push::new().addr(meta.a).addr(hh.a).addr(yh.a).addr(meta.a).u32(ff as u32).u32(h as u32).u32(hits.len() as u32).u32(0).addr(self.grid).u32(kd).addr(ext.0).u32(ext.1).u32(ext.2);
-        self.g.dispatch(if x { "moe1_dnx" } else { "moe1_down" }, &p, h.div_ceil(16) as u32);
+        if q {
+            self.g.form("moe1_dnx_q", kd as usize, 0, &p, h.div_ceil(16) as u32, 1);
+        } else {
+            self.g.dispatch(if x { "moe1_dnx" } else { "moe1_down" }, &p, h.div_ceil(16) as u32);
+        }
         self.g.barrier();
     }
 
@@ -1753,7 +1859,9 @@ impl GpuModel {
         let kgu = pack_gu(kg, ku);
         let grid = self.grid;
         let x = self.moe_x.get(l).copied().unwrap_or(false);
+        let q = self.moe_q.get(l).copied().unwrap_or(false);
         let nx = self.use_moen_x(l);
+        let nq = nx && q;
         let ts = 8 + 8 * dm.nu;
         let tab = self.zs.as_ref().unwrap().tab;
         if let Some(o) = both {
@@ -1761,14 +1869,18 @@ impl GpuModel {
             self.g.dispatch("share1", &p, 1);
             self.g.barrier();
             let p = Push::new().addr(o.a).addr(m.a).addr(o.at(512)).addr(bh.a).u32(dm.h as u32).u32(dm.ff as u32).addr(grid).u32(kgu).addr(self.ebias).u32(self.act_mode()).u32((l * dm.ne) as u32);
-            if nx {
+            if nq {
+                self.g.form("moen_gux_q", kg as usize, ku, &p, groups(dm.ff, 16), (n * dm.nu) as u32);
+            } else if nx {
                 self.g.dispatch2("moen_gux", &p, groups(dm.ff, 16), (n * dm.nu) as u32);
             } else {
                 self.g.dispatch2("moen_gu", &p, dm.ff as u32, (n * dm.nu) as u32);
             }
             self.g.barrier();
             let p = Push::new().addr(o.a).addr(bh.a).addr(yx.a).addr(o.at(576)).u32(dm.ff as u32).u32(dm.h as u32).addr(grid).u32(kd).addr(self.ebias).u32(self.act_mode()).u32((l * dm.ne) as u32);
-            if nx {
+            if nq {
+                self.g.form("moen_dnx_q", kd as usize, 0, &p, groups(dm.h, 16), (n * dm.nu) as u32);
+            } else if nx {
                 self.g.dispatch2("moen_dnx", &p, groups(dm.h, 16), (n * dm.nu) as u32);
             } else {
                 self.g.dispatch2("moen_down", &p, groups(dm.h, 4), (n * dm.nu) as u32);
@@ -1778,7 +1890,9 @@ impl GpuModel {
         for t in 0..alone {
             let tb = tab.a + (t * ts * 4) as u64;
             let p = Push::new().addr(tb + 32).addr(m.at(t * dm.h)).addr(bh.at(t * dm.nu * dm.ff)).addr(tb).u32(dm.h as u32).u32(dm.ff as u32).u32(1).addr(grid).u32(kgu).addr(self.ebias).u32(self.act_mode()).u32((l * dm.ne) as u32);
-            if x {
+            if q {
+                self.g.form("moe1_gux_q", kg as usize, ku, &p, dm.ff.div_ceil(16) as u32, dm.nu as u32);
+            } else if x {
                 self.g.dispatch2("moe1_gux", &p, dm.ff.div_ceil(8) as u32, dm.nu as u32);
             } else {
                 self.g.dispatch2("moe1_gu", &p, dm.ff as u32, dm.nu as u32);
@@ -1790,7 +1904,11 @@ impl GpuModel {
         for t in 0..alone {
             let tb = tab.a + (t * ts * 4) as u64;
             let p = Push::new().addr(tb + 32).addr(bh.at(t * dm.nu * dm.ff)).addr(yx.at(t * dm.h)).addr(tb).u32(dm.ff as u32).u32(dm.h as u32).u32(0).u32(1).addr(grid).u32(kd).addr(self.ebias).u32(self.act_mode()).u32((l * dm.ne) as u32);
-            self.g.dispatch(if x { "moe1_dnx" } else { "moe1_down" }, &p, dm.h.div_ceil(16) as u32);
+            if q {
+                self.g.form("moe1_dnx_q", kd as usize, 0, &p, dm.h.div_ceil(16) as u32, 1);
+            } else {
+                self.g.dispatch(if x { "moe1_dnx" } else { "moe1_down" }, &p, dm.h.div_ceil(16) as u32);
+            }
         }
     }
 
@@ -1844,15 +1962,34 @@ impl GpuModel {
 
     fn pick_turbo(&mut self) -> Result<(), String> {
         let dm = self.dm;
-        let warm = 0.03f32.to_bits();
-        for name in ["m", "q", "gate"] {
-            let b = self.s(name);
-            let n = if name == "m" { ZT * dm.h } else { ZT * dm.nh * dm.hd };
-            self.g.fill_u32(b.b, (n * 4) as u64, warm);
+        let first_exp = self.exp_kind.iter().position(|k| *k != [0, 0, 0]);
+        let share_key = first_exp.map(|l| {
+            let k = self.exp_kind[l];
+            format!("share|{}|{}x{}x{}|{}_{}_{}|{}|q{}", self.g.cache_key, dm.h, dm.ff, dm.nu, k[0], k[1], k[2], self.use_moen_x(l) as u8, self.moe_q.get(l).copied().unwrap_or(false) as u8)
+        });
+        let cached_share = share_key.as_deref().and_then(tuning_get).and_then(|s| s.parse::<f32>().ok());
+        let fits = self.idx.is_some() && self.kv_q8 && dm.hd == 256 && dm.nh / dm.nkv <= 8 && !self.cpu.cfg.gemma && self.s("q").a % 16 == 0 && (self.kv_pt * self.kv_row) % 16 == 0 && self.slots.iter().all(|s| s.0 % 16 == 0);
+        let split_key = format!("split|{}|{}x{}x{}|{}", self.g.cache_key, dm.nh, dm.nkv, dm.hd, self.kv_pt);
+        let cached_split = if fits && !self.slots.is_empty() { tuning_get(&split_key).and_then(|s| s.parse::<u8>().ok()).map(|v| v != 0) } else { None };
+        let need_share = self.share > 0 && dm.nu <= 8 && first_exp.is_some() && cached_share.is_none();
+        let need_split = fits && !self.slots.is_empty() && cached_split.is_none();
+        if let Some(v) = cached_share {
+            self.share_max = v;
         }
-        self.g.submit_wait()?;
+        if let Some(v) = cached_split {
+            self.split = v;
+        }
+        if need_share || need_split {
+            let warm = 0.03f32.to_bits();
+            for name in ["m", "q", "gate"] {
+                let b = self.s(name);
+                let n = if name == "m" { ZT * dm.h } else { ZT * dm.nh * dm.hd };
+                self.g.fill_u32(b.b, (n * 4) as u64, warm);
+            }
+            self.g.submit_wait()?;
+        }
         let (both, tab) = self.zs.as_ref().map(|z| (z.both, z.tab)).unwrap();
-        if let (true, Some(l)) = (self.share > 0 && dm.nu <= 8, self.exp_kind.iter().position(|k| *k != [0, 0, 0])) {
+        if let (true, Some(l)) = (need_share, first_exp) {
             let [gs, us, _] = self.exp_sizes[l];
             let cls = self.layer_class[l];
             let pool: Vec<u64> = self.slots.iter().zip(&self.slot_class).filter(|(_, c)| **c == cls).map(|(s, _)| s.0).take(ZT / 2 * dm.nu).collect();
@@ -1871,11 +2008,13 @@ impl GpuModel {
                 self.g.upload(tab.b, 0, &bytes)?;
                 let (old, new) = self.race("shared experts", &|g| g.run_experts(l, ZT, None), &|g| g.run_experts(l, ZT, Some(both)))?;
                 self.share_max = (0.5 * old / new.max(1e-9)) as f32;
+                if let Some(k) = &share_key {
+                    tuning_put(k, &format!("{:.6}", self.share_max));
+                }
                 eprintln!("shared experts share_max: {:.3}", self.share_max);
             }
         }
-        let fits = self.idx.is_some() && self.kv_q8 && dm.hd == 256 && dm.nh / dm.nkv <= 8 && !self.cpu.cfg.gemma && self.s("q").a % 16 == 0 && (self.kv_pt * self.kv_row) % 16 == 0 && self.slots.iter().all(|s| s.0 % 16 == 0);
-        if fits && !self.slots.is_empty() {
+        if need_split {
             let pages = MAX_KEYS.div_ceil(self.kv_pt) + 1;
             let far = (self.kv_pt * self.kv_row) as u64;
             let mut both = Vec::new();
@@ -1894,15 +2033,185 @@ impl GpuModel {
                 g.g.dispatch("attn_gqa", &p, (ZT * dm.nkv) as u32);
             }, &move |g| g.split_attn(kc, vc, pos0, ZT, 0, scale))?;
             self.split = new < old;
+            tuning_put(&split_key, if self.split { "1" } else { "0" });
         }
         if std::env::var("LMX_CHECK_MOEN").is_ok() {
             self.check_moen_parity()?;
+        }
+        if std::env::var("LMX_CHECK_MOEQ").is_ok() {
+            self.check_moeq_parity()?;
         }
         if std::env::var("LMX_CHECK_MVIK").is_ok() {
             self.check_mvik_parity()?;
         }
         if std::env::var("LMX_CHECK_PREFILL").is_ok() {
             self.check_prefill_parity()?;
+        }
+        Ok(())
+    }
+
+    fn check_moeq_parity(&mut self) -> Result<(), String> {
+        let dm = self.dm;
+        let both = self.zs.as_ref().ok_or("zs missing")?.both;
+        let (m, bh, yx) = (self.s("m"), self.s("bh"), self.s("yexp"));
+        let mv: Vec<f32> = (0..(8 * dm.h)).map(|i| ((i * 37 % 101) as f32 - 50.0) * 0.02).collect();
+        let mbytes: Vec<u8> = mv.iter().flat_map(|v| v.to_le_bytes()).collect();
+        self.g.upload(m.b, 0, &mbytes)?;
+        let pcs: [u32; 4] = [1, 2, 5, 8];
+        let total_pairs: usize = pcs.iter().map(|&c| c as usize).sum();
+        let hh_bytes = (total_pairs * dm.ff * 4) as u64;
+        let y_bytes = (total_pairs * dm.h * 4) as u64;
+        let (_, hh_rb, hh_ptr) = self.g.readback_buffer(hh_bytes)?;
+        let (_, y_rb, y_ptr) = self.g.readback_buffer(y_bytes)?;
+        let y1_bytes = (dm.h * 4) as u64;
+        let hh1_bytes = (dm.nu * dm.ff * 4) as u64;
+        let (_, hh1_rb, hh1_ptr) = self.g.readback_buffer(hh1_bytes)?;
+        let (_, y1_rb, y1_ptr) = self.g.readback_buffer(y1_bytes)?;
+        let mut seen: Vec<[u32; 3]> = Vec::new();
+        let act = self.act_mode();
+        let eb = self.ebias;
+        let grid = self.grid;
+        let cpu = Arc::clone(&self.cpu);
+        let check = |label: &str, got: &[f32], ref_y: &[f32]| -> Result<(), String> {
+            let (mut dot, mut na, mut nb, mut dsq) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+            let mut bad = 0usize;
+            for (&a, &b) in got.iter().zip(ref_y.iter()) {
+                if !a.is_finite() || !b.is_finite() {
+                    bad += 1;
+                    continue;
+                }
+                let (fa, fb) = (a as f64, b as f64);
+                dot += fa * fb;
+                na += fa * fa;
+                nb += fb * fb;
+                dsq += (fa - fb) * (fa - fb);
+            }
+            let cos = dot / (na.sqrt() * nb.sqrt()).max(1e-30);
+            let rel_l2 = dsq.sqrt() / nb.sqrt().max(1e-30);
+            eprintln!("moeq parity {label}: cos={cos:.6} rel_l2={rel_l2:.5} nonfinite={bad}");
+            if bad > 0 || !cos.is_finite() || cos < 0.999 || !rel_l2.is_finite() || rel_l2 > 0.015 {
+                return Err(format!("moeq parity failed for {label}: cos={cos:.6}, rel_l2={rel_l2:.5}, nonfinite={bad}"));
+            }
+            Ok(())
+        };
+        for l in 0..self.exp_kind.len() {
+            if !self.moe_q.get(l).copied().unwrap_or(false) {
+                continue;
+            }
+            let [kg, ku, kd] = self.exp_kind[l];
+            if seen.contains(&[kg, ku, kd]) {
+                continue;
+            }
+            seen.push([kg, ku, kd]);
+            let kgu = pack_gu(kg, ku);
+            let [gs, us, ds] = self.exp_sizes[l];
+            let slot_sz = (gs + us + ds).next_multiple_of(256);
+            let n_exp = dm.nu.max(4);
+            let mut blob = vec![0u8; n_exp * slot_sz];
+            for e in 0..n_exp {
+                let parts = cpu.expert_bytes(l, e);
+                let mut off = e * slot_sz;
+                for part in parts {
+                    blob[off..off + part.len()].copy_from_slice(part);
+                    off += part.len();
+                }
+            }
+            let (exp_a, exp_b) = self.g.buffer(blob.len() as u64)?;
+            self.g.upload(exp_b, 0, &blob)?;
+
+            // 1) moe1_gux_q + moe1_dnx_q vs moe1_gux + moe1_dnx
+            let mut tab1 = Vec::with_capacity(dm.nu * 8);
+            for e in 0..dm.nu {
+                let base = exp_a + (e * slot_sz) as u64;
+                let (ga, ua, da) = (base, base + gs as u64, base + (gs + us) as u64);
+                tab1.extend_from_slice(&[ga as u32, (ga >> 32) as u32, ua as u32, (ua >> 32) as u32, da as u32, (da >> 32) as u32, e as u32, (0.125f32).to_bits()]);
+            }
+            let t1b: Vec<u8> = tab1.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let (t1a, t1buf) = self.g.buffer(t1b.len() as u64)?;
+            self.g.upload(t1buf, 0, &t1b)?;
+            let run1 = |g: &mut Gpu, is_q: bool| -> Result<(Vec<f32>, Vec<f32>), String> {
+                g.fill_u32(bh.b, hh1_bytes, 0);
+                g.fill_u32(yx.b, y1_bytes, 0);
+                g.barrier();
+                let p = Push::new().addr(t1a).addr(m.a).addr(bh.a).addr(t1a).u32(dm.h as u32).u32(dm.ff as u32).u32(0).addr(grid).u32(kgu).addr(eb).u32(act).u32((l * dm.ne) as u32);
+                if is_q {
+                    g.form("moe1_gux_q", kg as usize, ku, &p, dm.ff.div_ceil(16) as u32, dm.nu as u32);
+                } else {
+                    g.dispatch2("moe1_gux", &p, dm.ff.div_ceil(8) as u32, dm.nu as u32);
+                }
+                g.barrier();
+                let p = Push::new().addr(t1a).addr(bh.a).addr(yx.a).addr(t1a).u32(dm.ff as u32).u32(dm.h as u32).u32(dm.nu as u32).u32(0).addr(grid).u32(kd).addr(eb).u32(act).u32((l * dm.ne) as u32);
+                if is_q {
+                    g.form("moe1_dnx_q", kd as usize, 0, &p, dm.h.div_ceil(16) as u32, 1);
+                } else {
+                    g.dispatch("moe1_dnx", &p, dm.h.div_ceil(16) as u32);
+                }
+                g.barrier();
+                g.copy(bh.b, 0, hh1_rb, 0, hh1_bytes);
+                g.copy(yx.b, 0, y1_rb, 0, y1_bytes);
+                g.submit_wait()?;
+                let hh = unsafe { std::slice::from_raw_parts(hh1_ptr as *const f32, dm.nu * dm.ff).to_vec() };
+                let y = unsafe { std::slice::from_raw_parts(y1_ptr as *const f32, dm.h).to_vec() };
+                Ok((hh, y))
+            };
+            let (hh1_ref, y1_ref) = run1(&mut self.g, false)?;
+            let (hh1_q, y1_q) = run1(&mut self.g, true)?;
+            check(&format!("moe1_gux_q kinds={:?} layer={l}", [kg, ku, kd]), &hh1_q, &hh1_ref)?;
+            check(&format!("moe1_dnx_q kinds={:?} layer={l}", [kg, ku, kd]), &y1_q, &y1_ref)?;
+
+            // 2) moen_gux_q + moen_dnx_q vs moen_gux + moen_dnx
+            let mut meta = vec![0u32; 704];
+            let mut ps = 0u32;
+            for (item, &pc) in pcs.iter().enumerate() {
+                let base = exp_a + (item * slot_sz) as u64;
+                let (ga, ua, da) = (base, base + gs as u64, base + (gs + us) as u64);
+                let tb = item * 8;
+                meta[tb] = ga as u32;
+                meta[tb + 1] = (ga >> 32) as u32;
+                meta[tb + 2] = ua as u32;
+                meta[tb + 3] = (ua >> 32) as u32;
+                meta[tb + 4] = da as u32;
+                meta[tb + 5] = (da >> 32) as u32;
+                meta[tb + 6] = ps;
+                meta[tb + 7] = pc | ((item as u32) << 16);
+                for k in 0..pc as usize {
+                    let pi = ps as usize + k;
+                    meta[512 + pi] = (pi % 8) as u32;
+                    meta[576 + pi] = (0.1f32 + 0.03f32 * pi as f32).to_bits();
+                }
+                ps += pc;
+            }
+            let meta_bytes: Vec<u8> = meta.iter().flat_map(|v| v.to_le_bytes()).collect();
+            self.g.upload(both.b, 0, &meta_bytes)?;
+            let runn = |g: &mut Gpu, is_q: bool| -> Result<(Vec<f32>, Vec<f32>), String> {
+                g.fill_u32(bh.b, hh_bytes, 0);
+                g.fill_u32(yx.b, y_bytes, 0);
+                g.barrier();
+                let p = Push::new().addr(both.a).addr(m.a).addr(both.at(512)).addr(bh.a).u32(dm.h as u32).u32(dm.ff as u32).addr(grid).u32(kgu).addr(eb).u32(act).u32((l * dm.ne) as u32);
+                if is_q {
+                    g.form("moen_gux_q", kg as usize, ku, &p, groups(dm.ff, 16), pcs.len() as u32);
+                } else {
+                    g.dispatch2("moen_gux", &p, groups(dm.ff, 16), pcs.len() as u32);
+                }
+                g.barrier();
+                let p = Push::new().addr(both.a).addr(bh.a).addr(yx.a).addr(both.at(576)).u32(dm.ff as u32).u32(dm.h as u32).addr(grid).u32(kd).addr(eb).u32(act).u32((l * dm.ne) as u32);
+                if is_q {
+                    g.form("moen_dnx_q", kd as usize, 0, &p, groups(dm.h, 16), pcs.len() as u32);
+                } else {
+                    g.dispatch2("moen_dnx", &p, groups(dm.h, 16), pcs.len() as u32);
+                }
+                g.barrier();
+                g.copy(bh.b, 0, hh_rb, 0, hh_bytes);
+                g.copy(yx.b, 0, y_rb, 0, y_bytes);
+                g.submit_wait()?;
+                let hh = unsafe { std::slice::from_raw_parts(hh_ptr as *const f32, total_pairs * dm.ff).to_vec() };
+                let y = unsafe { std::slice::from_raw_parts(y_ptr as *const f32, total_pairs * dm.h).to_vec() };
+                Ok((hh, y))
+            };
+            let (hhn_ref, yn_ref) = runn(&mut self.g, false)?;
+            let (hhn_q, yn_q) = runn(&mut self.g, true)?;
+            check(&format!("moen_gux_q kinds={:?} layer={l}", [kg, ku, kd]), &hhn_q, &hhn_ref)?;
+            check(&format!("moen_dnx_q kinds={:?} layer={l}", [kg, ku, kd]), &yn_q, &yn_ref)?;
         }
         Ok(())
     }
@@ -2306,7 +2615,7 @@ impl GpuModel {
         Ok(())
     }
 
-    fn record_zs_moe(&mut self, l: usize, n: usize) -> Result<(), String> {
+    fn record_zs_moe(&mut self, l: usize, n: usize, defer_shexp: bool) -> Result<(), String> {
         let dm = self.dm;
         let (m, lg, sg, sh, yx, y, sa) = (self.s("m"), self.s("logits"), self.s("sg"), self.s("sh"), self.s("yexp"), self.s("y"), self.s("slot_addr"));
         let [gs, us, _] = self.exp_sizes[l];
@@ -2342,6 +2651,9 @@ impl GpuModel {
         let split_relay = !self.marks.is_empty() && self.g.relay_split();
         if split_relay {
             self.marks[l] = self.g.relay_tell()?;
+        }
+        if defer_shexp {
+            self.shared_ffn(l, n, false);
         }
         self.run_experts(l, n, both);
         if !self.marks.is_empty() {
@@ -2426,26 +2738,161 @@ impl GpuModel {
         y
     }
 
-    fn serve_zs(&mut self, n: usize) -> Result<(), String> {
+    fn zs_flush_ple(&mut self, flushed: &mut bool) {
+        if !self.defer_ple || *flushed {
+            return;
+        }
+        *flushed = true;
         let cpu = Arc::clone(&self.cpu);
-        let (h, ne, nl, nu) = (self.dm.h, self.dm.ne, cpu.cfg.n_layer, self.dm.nu);
+        let nl = cpu.cfg.n_layer;
+        let (base, stride, seq) = {
+            let z = self.zs.as_ref().unwrap();
+            (z.mail.2 as *mut u32, z.stride, z.seq)
+        };
+        let th = Instant::now();
+        let (toks, cnt, h1, h2) = self.ple_req;
+        let e = cpu.ple_embed_batch(&toks[..cnt], h1, h2);
+        let pb = unsafe { base.add(nl * ZT * stride) };
+        for (i, v) in e.iter().enumerate() {
+            unsafe { std::ptr::write_volatile(pb.add(64 + i), v.to_bits()) };
+        }
+        std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+        unsafe { std::ptr::write_volatile(pb, seq) };
+        self.t_host += th.elapsed().as_secs_f64();
+    }
+
+    fn zs_try_step(&mut self, st: &mut ZsPump, limit: usize, idle: Option<&Instant>) -> Result<bool, String> {
+        let cpu = Arc::clone(&self.cpu);
+        let (h, ne, nu) = (self.dm.h, self.dm.ne, self.dm.nu);
         let (base, stride, seq, land) = {
             let z = self.zs.as_ref().unwrap();
             (z.mail.2 as *mut u32, z.stride, z.seq, z.late.2 as *mut u32)
         };
-        if self.defer_ple {
-            self.defer_ple = false;
-            let th = Instant::now();
-            let (toks, cnt, h1, h2) = self.ple_req;
-            let e = cpu.ple_embed_batch(&toks[..cnt], h1, h2);
-            let pb = unsafe { base.add(nl * ZT * stride) };
-            for (i, v) in e.iter().enumerate() {
-                unsafe { std::ptr::write_volatile(pb.add(64 + i), v.to_bits()) };
+        let n = st.n;
+        while st.l < limit && self.dense[st.l] {
+            st.l += 1;
+        }
+        if st.l >= limit {
+            return Ok(false);
+        }
+        if unsafe { std::ptr::read_volatile(base.add(ZS_DOOM)) } == seq {
+            st.doomed = true;
+            return Ok(false);
+        }
+        let l = st.l;
+        static OLD_POLL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let old_poll = *OLD_POLL.get_or_init(|| std::env::var("LMX_RELAY_POLL").as_deref() == Ok("old"));
+        let ready = if old_poll {
+            self.marks.get(l).map(|m| self.g.told(*m)).unwrap_or(true) && (0..n).all(|t| unsafe { std::ptr::read_volatile(base.add((l * ZT + t) * stride)) } == seq)
+        } else {
+            (0..n).all(|t| unsafe { std::ptr::read_volatile(base.add((l * ZT + t) * stride)) } == seq) && self.marks.get(l).map(|m| self.g.told(*m)).unwrap_or(true)
+        };
+        if !ready {
+            return Ok(false);
+        }
+        std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+        if let Some(t) = idle {
+            self.t_gpu += t.elapsed().as_secs_f64();
+        }
+        let lp = unsafe { base.add(l * ZT * stride) };
+        let rd = |t: usize, i: usize| unsafe { std::ptr::read_volatile(lp.add(t * stride + i)) };
+        let mut kinds: [Vec<(usize, Vec<(usize, f32)>)>; 2] = [Vec::new(), Vec::new()];
+        let mut mask = 0u32;
+        st.picked.clear();
+        for t in 0..n {
+            for k in 0..nu {
+                let e = rd(t, 18 + k) as usize;
+                if e < ne {
+                    self.counts[l * ne + e] += 1.0;
+                    if self.writing {
+                        self.life[l * ne + e] += 1.0;
+                    }
+                    st.picked.push(e);
+                }
+            }
+            let nm = rd(t, 1) as usize;
+            let slow = rd(t, 27);
+            st.tok_miss[t] = nm > 0;
+            self.hits += rd(t, 26) as u64;
+            self.misses += nm as u64;
+            for k in 0..nm {
+                let e = rd(t, 2 + k) as usize;
+                let w = f32::from_bits(rd(t, 10 + k));
+                let late = (slow >> k & 1) as usize;
+                if late == 1 {
+                    mask |= 1 << t;
+                    self.n_late += 1;
+                }
+                match kinds[late].iter_mut().find(|g| g.0 == e) {
+                    Some(g) => g.1.push((t, w)),
+                    None => kinds[late].push((e, vec![(t, w)])),
+                }
+            }
+        }
+        let all = st.picked.len();
+        self.n_pick += all as u64;
+        st.picked.sort_unstable();
+        st.picked.dedup();
+        self.n_uniq += st.picked.len() as u64;
+        if n > 1 && all > 0 {
+            self.uq += 0.02 * (st.picked.len() as f32 / all as f32 - self.uq);
+        }
+        let [mut now, mut slow] = kinds;
+        if !now.is_empty() || !slow.is_empty() {
+            for (t, &miss) in st.tok_miss[..n].iter().enumerate() {
+                if miss {
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(lp.add(t * stride + 128) as *const f32, st.ms.as_mut_ptr().add(t * h), h);
+                    }
+                }
+            }
+        }
+        if slow.is_empty() {
+            if self.late_ok(l) {
+                let p = unsafe { land.add(l * (LATE_HEAD + ZT * h)) };
+                unsafe { std::ptr::write_volatile(p.add(1), 0) };
+                std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+                unsafe { std::ptr::write_volatile(p, seq) };
+            }
+        } else {
+            slow.sort_by_key(|g| g.0);
+            if self.cold > 0 {
+                let bytes: Vec<&[u8]> = slow.iter().flat_map(|g| cpu.expert_bytes(l, g.0)).collect();
+                crate::os::prefetch(&bytes);
+            }
+        }
+        if !now.is_empty() {
+            now.sort_by_key(|g| g.0);
+            let y = self.work_out(l, &st.ms, n, &now);
+            for t in 0..n {
+                unsafe { std::ptr::copy_nonoverlapping(y[t * h..].as_ptr() as *const u32, lp.add(t * stride + 128 + h), h) };
             }
             std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
-            unsafe { std::ptr::write_volatile(pb, seq) };
-            self.t_host += th.elapsed().as_secs_f64();
+            unsafe { std::ptr::write_volatile(lp.add(64), seq) };
         }
+        if let Some(m) = self.marks.get(l) {
+            self.g.reply(*m);
+        }
+        if !slow.is_empty() {
+            st.later.push_back(Later { l, ms: st.ms.clone(), groups: slow, at: 0, y: Vec::new(), mask });
+        }
+        st.l += 1;
+        Ok(true)
+    }
+
+    fn zs_pump_ready(&mut self, st: &mut ZsPump, limit: usize) -> Result<(), String> {
+        while !st.doomed && self.zs_try_step(st, limit, None)? {}
+        Ok(())
+    }
+
+    fn serve_zs(&mut self, mut st: ZsPump, ple_flushed: &mut bool) -> Result<(), String> {
+        let (h, nl) = (self.dm.h, self.cpu.cfg.n_layer);
+        let (seq, land) = {
+            let z = self.zs.as_ref().unwrap();
+            (z.seq, z.late.2 as *mut u32)
+        };
+        let n = st.n;
+        self.zs_flush_ple(ple_flushed);
         let post = |l: usize, mask: u32, y: &[f32]| {
             let p = unsafe { land.add(l * (LATE_HEAD + ZT * h)) };
             for t in (0..n).filter(|t| mask >> t & 1 != 0) {
@@ -2455,137 +2902,42 @@ impl GpuModel {
             std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
             unsafe { std::ptr::write_volatile(p, seq) };
         };
-        static OLD_POLL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let old_poll = *OLD_POLL.get_or_init(|| std::env::var("LMX_RELAY_POLL").as_deref() == Ok("old"));
-        let mut later: std::collections::VecDeque<Later> = std::collections::VecDeque::new();
-        let mut ms = vec![0f32; n * h];
-        let mut picked: Vec<usize> = Vec::with_capacity(n * nu);
-        let mut tok_miss = [false; ZT];
-        let mut l = 0;
         let mut idle = Instant::now();
         let mut spins = 0u32;
-        while l < nl || !later.is_empty() {
-            if l < nl && self.dense[l] {
-                l += 1;
-                continue;
-            }
-            if unsafe { std::ptr::read_volatile(base.add(ZS_DOOM)) } == seq {
-                return Ok(());
-            }
-            let ready = if old_poll {
-                l < nl && self.marks.get(l).map(|m| self.g.told(*m)).unwrap_or(true) && (0..n).all(|t| unsafe { std::ptr::read_volatile(base.add((l * ZT + t) * stride)) } == seq)
-            } else {
-                l < nl && (0..n).all(|t| unsafe { std::ptr::read_volatile(base.add((l * ZT + t) * stride)) } == seq) && self.marks.get(l).map(|m| self.g.told(*m)).unwrap_or(true)
-            };
-            if !ready {
-                let Some(mut job) = later.pop_front() else {
-                    spins = spins.wrapping_add(1);
-                    if spins % 4096 == 0 && idle.elapsed().as_secs_f64() > 10.0 {
-                        return Err("the GPU stopped responding".into());
-                    }
-                    std::hint::spin_loop();
-                    continue;
-                };
-                self.t_gpu += idle.elapsed().as_secs_f64();
-                let to = (job.at + 4).min(job.groups.len());
-                let y = self.work_out(job.l, &job.ms, n, &job.groups[job.at..to]);
-                if job.y.is_empty() {
-                    job.y = y;
-                } else {
-                    job.y.iter_mut().zip(&y).for_each(|(a, b)| *a += b);
-                }
-                job.at = to;
-                if job.at == job.groups.len() {
-                    post(job.l, job.mask, &job.y);
-                } else {
-                    later.push_front(job);
-                }
+        while st.l < nl || !st.later.is_empty() {
+            if self.zs_try_step(&mut st, nl, Some(&idle))? {
+                spins = 0;
                 idle = Instant::now();
                 continue;
             }
-            std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+            if st.doomed {
+                return Ok(());
+            }
+            if st.l >= nl && st.later.is_empty() {
+                break;
+            }
+            let Some(mut job) = st.later.pop_front() else {
+                spins = spins.wrapping_add(1);
+                if spins % 4096 == 0 && idle.elapsed().as_secs_f64() > 10.0 {
+                    return Err("the GPU stopped responding".into());
+                }
+                std::hint::spin_loop();
+                continue;
+            };
             self.t_gpu += idle.elapsed().as_secs_f64();
-            let lp = unsafe { base.add(l * ZT * stride) };
-            let rd = |t: usize, i: usize| unsafe { std::ptr::read_volatile(lp.add(t * stride + i)) };
-            let mut kinds: [Vec<(usize, Vec<(usize, f32)>)>; 2] = [Vec::new(), Vec::new()];
-            let mut mask = 0u32;
-            picked.clear();
-            for t in 0..n {
-                for k in 0..nu {
-                    let e = rd(t, 18 + k) as usize;
-                    if e < ne {
-                        self.counts[l * ne + e] += 1.0;
-                        if self.writing {
-                            self.life[l * ne + e] += 1.0;
-                        }
-                        picked.push(e);
-                    }
-                }
-                let nm = rd(t, 1) as usize;
-                let slow = rd(t, 27);
-                tok_miss[t] = nm > 0;
-                self.hits += rd(t, 26) as u64;
-                self.misses += nm as u64;
-                for k in 0..nm {
-                    let e = rd(t, 2 + k) as usize;
-                    let w = f32::from_bits(rd(t, 10 + k));
-                    let late = (slow >> k & 1) as usize;
-                    if late == 1 {
-                        mask |= 1 << t;
-                        self.n_late += 1;
-                    }
-                    match kinds[late].iter_mut().find(|g| g.0 == e) {
-                        Some(g) => g.1.push((t, w)),
-                        None => kinds[late].push((e, vec![(t, w)])),
-                    }
-                }
-            }
-            let all = picked.len();
-            self.n_pick += all as u64;
-            picked.sort_unstable();
-            picked.dedup();
-            self.n_uniq += picked.len() as u64;
-            if n > 1 && all > 0 {
-                self.uq += 0.02 * (picked.len() as f32 / all as f32 - self.uq);
-            }
-            let [mut now, mut slow] = kinds;
-            if !now.is_empty() || !slow.is_empty() {
-                for (t, &miss) in tok_miss[..n].iter().enumerate() {
-                    if miss {
-                        unsafe {
-                            std::ptr::copy_nonoverlapping(lp.add(t * stride + 128) as *const f32, ms.as_mut_ptr().add(t * h), h);
-                        }
-                    }
-                }
-            }
-            if slow.is_empty() {
-                if self.late_ok(l) {
-                    post(l, 0, &[]);
-                }
+            let to = (job.at + 4).min(job.groups.len());
+            let y = self.work_out(job.l, &job.ms, n, &job.groups[job.at..to]);
+            if job.y.is_empty() {
+                job.y = y;
             } else {
-                slow.sort_by_key(|g| g.0);
-                if self.cold > 0 {
-                    let bytes: Vec<&[u8]> = slow.iter().flat_map(|g| cpu.expert_bytes(l, g.0)).collect();
-                    crate::os::prefetch(&bytes);
-                }
+                job.y.iter_mut().zip(&y).for_each(|(a, b)| *a += b);
             }
-            if !now.is_empty() {
-                now.sort_by_key(|g| g.0);
-                let y = self.work_out(l, &ms, n, &now);
-                for t in 0..n {
-                    unsafe { std::ptr::copy_nonoverlapping(y[t * h..].as_ptr() as *const u32, lp.add(t * stride + 128 + h), h) };
-                }
-                std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
-                unsafe { std::ptr::write_volatile(lp.add(64), seq) };
+            job.at = to;
+            if job.at == job.groups.len() {
+                post(job.l, job.mask, &job.y);
+            } else {
+                st.later.push_front(job);
             }
-            if let Some(m) = self.marks.get(l) {
-                self.g.reply(*m);
-            }
-            if !slow.is_empty() {
-                later.push_back(Later { l, ms: ms.clone(), groups: slow, at: 0, y: Vec::new(), mask });
-            }
-            l += 1;
-            spins = 0;
             idle = Instant::now();
         }
         Ok(())
@@ -2730,13 +3082,15 @@ impl GpuModel {
         }
         let bytes: Vec<&[u8]> = picks.iter().map(|p| p.0).chain(ahead.iter().copied()).flat_map(|k| cpu.expert_bytes(k / ne, k % ne)).collect();
         crate::os::prefetch(&bytes);
+        let mut moves: Vec<(vk::Buffer, u64, Vec<&[u8]>)> = Vec::with_capacity(picks.len());
         for &(key, slot) in &picks {
             let parts = cpu.expert_bytes(key / ne, key % ne);
             let (_, buf, off) = self.slots[slot];
-            self.g.stage(buf, off, &parts)?;
+            moves.push((buf, off, parts.to_vec()));
             self.owner[slot] = Some(key);
             self.set_slot(key, Some(slot));
         }
+        self.g.stage_all(&moves)?;
         self.g.flush_stage()?;
         for &(key, _) in &picks {
             crate::os::release(&cpu.expert_bytes(key / ne, key % ne));
@@ -2993,14 +3347,14 @@ impl GpuModel {
                 let (mq, md, ms, hq, hd, hs) = (self.s("mq"), self.s("md"), self.s("ms"), self.s("hq"), self.s("hd"), self.s("hs"));
                 let total = n * dm.h / 32;
                 let p = Push::new().addr(m.a).addr(mq.a).addr(md.a).addr(ms.a).u32(dm.h as u32).u32(total as u32).u32(dm.h as u32);
-                self.g.dispatch("q8rows", &p, groups(total, 64));
+                self.g.dispatch("q8rows", &p, groups(total, 8));
                 self.g.barrier();
                 let p = Push::new().addr(meta.a).addr(mq.a).addr(md.a).addr(ms.a).addr(meta.at(ho.pairs)).addr(bh.a).addr(meta.at(ho.pw)).u32(dm.h as u32).u32(dm.ff as u32).u32(1).u32(self.act_mode());
                 self.g.dispatch2("moe_q8", &p, groups(dm.ff, 64), items as u32);
                 self.g.barrier();
                 let total = pairs.len() * dm.ff / 32;
                 let p = Push::new().addr(bh.a).addr(hq.a).addr(hd.a).addr(hs.a).u32(dm.ff as u32).u32(total as u32).u32(dm.ff as u32);
-                self.g.dispatch("q8rows", &p, groups(total, 64));
+                self.g.dispatch("q8rows", &p, groups(total, 8));
                 self.g.barrier();
                 let p = Push::new().addr(meta.a).addr(hq.a).addr(hd.a).addr(hs.a).addr(meta.at(ho.pairs)).addr(yexp.a).addr(meta.at(ho.pw)).u32(dm.ff as u32).u32(dm.h as u32).u32(0).u32(0);
                 self.g.dispatch2("moe_q8", &p, groups(dm.h, 64), items as u32);
@@ -3010,16 +3364,21 @@ impl GpuModel {
             }
             if !int8 {
                 let nx = self.use_moen_x(l);
+                let nq = nx && self.moe_q.get(l).copied().unwrap_or(false);
                 if n <= 8 {
                     let p = Push::new().addr(meta.a).addr(m.a).addr(meta.at(ho.pairs)).addr(bh.a).u32(dm.h as u32).u32(dm.ff as u32).addr(self.grid).u32(kgu).addr(self.ebias).u32(self.act_mode()).u32((l * dm.ne) as u32);
-                    if nx {
+                    if nq {
+                        self.g.form("moen_gux_q", kg as usize, ku, &p, groups(dm.ff, 16), items as u32);
+                    } else if nx {
                         self.g.dispatch2("moen_gux", &p, groups(dm.ff, 16), items as u32);
                     } else {
                         self.g.dispatch2("moen_gu", &p, dm.ff as u32, items as u32);
                     }
                     self.g.barrier();
                     let p = Push::new().addr(meta.a).addr(bh.a).addr(yexp.a).addr(meta.at(ho.pw)).u32(dm.ff as u32).u32(dm.h as u32).addr(self.grid).u32(kd).addr(self.ebias).u32(self.act_mode()).u32((l * dm.ne) as u32);
-                    if nx {
+                    if nq {
+                        self.g.form("moen_dnx_q", kd as usize, 0, &p, groups(dm.h, 16), items as u32);
+                    } else if nx {
                         self.g.dispatch2("moen_dnx", &p, groups(dm.h, 16), items as u32);
                     } else {
                         self.g.dispatch2("moen_down", &p, groups(dm.h, 4), items as u32);
@@ -3028,7 +3387,9 @@ impl GpuModel {
                     let use_cm = self.g.coop_f16 && !old_pre;
                     if n_small > 0 {
                         let p = Push::new().addr(meta.a).addr(m.a).addr(meta.at(ho.pairs)).addr(bh.a).u32(dm.h as u32).u32(dm.ff as u32).addr(self.grid).u32(kgu).addr(self.ebias).u32(self.act_mode()).u32((l * dm.ne) as u32);
-                        if nx {
+                        if nq {
+                            self.g.form("moen_gux_q", kg as usize, ku, &p, groups(dm.ff, 16), n_small as u32);
+                        } else if nx {
                             self.g.dispatch2("moen_gux", &p, groups(dm.ff, 16), n_small as u32);
                         } else {
                             self.g.dispatch2("moen_gu", &p, dm.ff as u32, n_small as u32);
@@ -3041,7 +3402,9 @@ impl GpuModel {
                     self.g.barrier();
                     if n_small > 0 {
                         let p = Push::new().addr(meta.a).addr(bh.a).addr(yexp.a).addr(meta.at(ho.pw)).u32(dm.ff as u32).u32(dm.h as u32).addr(self.grid).u32(kd).addr(self.ebias).u32(self.act_mode()).u32((l * dm.ne) as u32);
-                        if nx {
+                        if nq {
+                            self.g.form("moen_dnx_q", kd as usize, 0, &p, groups(dm.h, 16), n_small as u32);
+                        } else if nx {
                             self.g.dispatch2("moen_dnx", &p, groups(dm.h, 16), n_small as u32);
                         } else {
                             self.g.dispatch2("moen_down", &p, groups(dm.h, 4), n_small as u32);
@@ -3238,7 +3601,27 @@ impl GpuModel {
         self.g.barrier();
     }
 
-    fn layer_pre(&mut self, l: usize, pos0: usize, n: usize) -> usize {
+    fn shared_ffn(&mut self, l: usize, n: usize, bar_end: bool) {
+        let dm = self.dm;
+        let (m, gsh, ush, hm, sg, sh) = (self.s("m"), self.s("gsh"), self.s("ush"), self.s("hmid"), self.s("sg"), self.s("sh"));
+        if !self.w.contains_key(&format!("blk.{l}.ffn_gate_shexp.weight")) {
+            self.ew(sh.a, sh.a, sh.a, sh.a, n * dm.h, 10, 1, 0.0);
+            self.ew(sg.a, sg.a, sg.a, sg.a, n, 10, 1, 0.0);
+            let _ = (m, gsh, ush, hm);
+            return;
+        }
+        self.mm(&format!("blk.{l}.ffn_gate_shexp.weight"), m.a, gsh.a, n, 0, false);
+        self.mm(&format!("blk.{l}.ffn_up_shexp.weight"), m.a, ush.a, n, 0, false);
+        if self.w.contains_key(&format!("blk.{l}.ffn_gate_inp_shexp.weight")) {
+            self.mm(&format!("blk.{l}.ffn_gate_inp_shexp.weight"), m.a, sg.a, n, 0, true);
+        } else {
+            self.ew(sg.a, sg.a, sg.a, sg.a, n, 14, 1, 30.0);
+        }
+        self.ew(gsh.a, ush.a, ush.a, hm.a, n * dm.ff, 3, 1, 1.0);
+        self.mm(&format!("blk.{l}.ffn_down_shexp.weight"), hm.a, sh.a, n, 0, bar_end);
+    }
+
+    fn layer_pre(&mut self, l: usize, pos0: usize, n: usize, defer_shexp: bool) -> usize {
         let cpu = Arc::clone(&self.cpu);
         let c = &cpu.cfg;
         let dm = self.dm;
@@ -3291,24 +3674,18 @@ impl GpuModel {
             self.dense_ffn(l, n);
             return al;
         }
-        let (m, lg, gsh, ush, hm, sg, sh) = (self.s("m"), self.s("logits"), self.s("gsh"), self.s("ush"), self.s("hmid"), self.s("sg"), self.s("sh"));
+        let (m, lg) = (self.s("m"), self.s("logits"));
+        if defer_shexp {
+            self.mm(&format!("blk.{l}.ffn_gate_inp.weight"), m.a, lg.a, n, 0, true);
+            return al;
+        }
         if !self.w.contains_key(&format!("blk.{l}.ffn_gate_shexp.weight")) {
             self.mm(&format!("blk.{l}.ffn_gate_inp.weight"), m.a, lg.a, n, 0, true);
-            self.ew(sh.a, sh.a, sh.a, sh.a, n * dm.h, 10, 1, 0.0);
-            self.ew(sg.a, sg.a, sg.a, sg.a, n, 10, 1, 0.0);
-            let _ = (gsh, ush, hm);
+            self.shared_ffn(l, n, true);
             return al;
         }
         self.mm(&format!("blk.{l}.ffn_gate_inp.weight"), m.a, lg.a, n, 0, false);
-        if self.w.contains_key(&format!("blk.{l}.ffn_gate_inp_shexp.weight")) {
-            self.mm(&format!("blk.{l}.ffn_gate_inp_shexp.weight"), m.a, sg.a, n, 0, false);
-        } else {
-            self.ew(sg.a, sg.a, sg.a, sg.a, n, 14, 1, 30.0);
-        }
-        self.mm(&format!("blk.{l}.ffn_gate_shexp.weight"), m.a, gsh.a, n, 0, false);
-        self.mm(&format!("blk.{l}.ffn_up_shexp.weight"), m.a, ush.a, n, 0, true);
-        self.ew(gsh.a, ush.a, ush.a, hm.a, n * dm.ff, 3, 1, 1.0);
-        self.mm(&format!("blk.{l}.ffn_down_shexp.weight"), hm.a, sh.a, n, 0, true);
+        self.shared_ffn(l, n, true);
         al
     }
 
@@ -3363,7 +3740,7 @@ impl GpuModel {
         }
         self.prologue(ta, pos0, h1a, h2a);
         self.tap_row = 0;
-        let mut al_a = self.layer_pre(0, pos0, na);
+        let mut al_a = self.layer_pre(0, pos0, na, false);
         self.layer_readout(na);
         let mut sa = self.g.submit_flip()?;
         let mut bank_swapped = false;
@@ -3372,7 +3749,7 @@ impl GpuModel {
         self.g.barrier();
         self.prologue(tb, pos0 + na, h1b, h2b);
         self.tap_row = na;
-        let mut al_b = self.layer_pre(0, pos0 + na, tb.len());
+        let mut al_b = self.layer_pre(0, pos0 + na, tb.len(), false);
         self.layer_readout(tb.len());
         let sb_res = self.g.submit_flip();
         let mut sb = match sb_res {
@@ -3399,7 +3776,7 @@ impl GpuModel {
                 self.ffn_back(l, al_a, na);
                 if l + 1 < nl {
                     self.tap_row = 0;
-                    al_a = self.layer_pre(l + 1, pos0, na);
+                    al_a = self.layer_pre(l + 1, pos0, na, false);
                     self.layer_readout(na);
                 }
                 sa = self.g.submit_flip()?;
@@ -3415,7 +3792,7 @@ impl GpuModel {
                 self.ffn_back(l, al_b, nb);
                 if l + 1 < nl {
                     self.tap_row = na;
-                    al_b = self.layer_pre(l + 1, pos0 + na, nb);
+                    al_b = self.layer_pre(l + 1, pos0 + na, nb, false);
                     self.layer_readout(nb);
                 }
                 sb = self.g.submit_flip()?;
@@ -3491,16 +3868,23 @@ impl GpuModel {
             }
             self.g.barrier();
         }
+        static NO_DEFER_SHEXP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        static NO_PUMP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let can_defer_shexp = zs && relayed && self.g.relay_split() && !c.gemma && !*NO_DEFER_SHEXP.get_or_init(|| std::env::var("LMX_NO_DEFER_SHEXP").is_ok());
+        let do_pump = zs && relayed && !*NO_PUMP.get_or_init(|| std::env::var("LMX_NO_PUMP").is_ok());
+        let mut zs_st = if zs { Some(ZsPump::new(n, dm.h, dm.nu)) } else { None };
+        let mut ple_flushed = false;
         let mut step_err: Option<String> = None;
         for l in 0..c.n_layer {
-            let al = self.layer_pre(l, pos0, n);
+            let defer_sh = can_defer_shexp && !self.dense[l];
+            let al = self.layer_pre(l, pos0, n, defer_sh);
             if zs && self.dense[l] {
                 self.dense_out(n);
                 self.ffn_back(l, al, n);
                 continue;
             }
             if zs {
-                if let Err(e) = self.record_zs_moe(l, n) {
+                if let Err(e) = self.record_zs_moe(l, n, defer_sh) {
                     step_err = Some(e);
                     break;
                 }
@@ -3508,6 +3892,17 @@ impl GpuModel {
                     self.write_late(l, al, n);
                 } else {
                     self.ffn_back(l, al, n);
+                }
+                if do_pump {
+                    if !ple_flushed {
+                        self.zs_flush_ple(&mut ple_flushed);
+                    }
+                    if let Some(st) = zs_st.as_mut() {
+                        if let Err(e) = self.zs_pump_ready(st, l + 1) {
+                            step_err = Some(e);
+                            break;
+                        }
+                    }
                 }
                 continue;
             }
@@ -3552,7 +3947,7 @@ impl GpuModel {
                     let _ = self.g.submit_wait();
                     return Err(e);
                 }
-                let served = self.serve_zs(n);
+                let served = self.serve_zs(zs_st.take().unwrap(), &mut ple_flushed);
                 self.g.reply_all();
                 if let Err(e) = served {
                     self.defer_ple = false;
@@ -3579,7 +3974,7 @@ impl GpuModel {
                 let _ = self.g.submit_wait();
                 return Err(e);
             }
-            let served = self.serve_zs(n);
+            let served = self.serve_zs(zs_st.take().unwrap(), &mut ple_flushed);
             self.g.reply_all();
             if let Err(e) = served {
                 self.defer_ple = false;
@@ -3717,8 +4112,14 @@ impl GpuModel {
         self.drafter = Some(d);
         let need = nb * dims[0] * dims[3].div_ceil(ATTN_SPLIT) * (dims[2] + 2);
         if dims[2] == 128 && dims[0] / dims[1] <= 8 && need <= self.part_n && a.iter().all(|v| v % 16 == 0) {
-            let (old, new) = self.race("split guesser attention", &move |g| g.draft_attn(a, dims[3], nb, dims, false), &move |g| g.draft_attn(a, dims[3], nb, dims, true))?;
-            self.dsplit = new < old;
+            let dkey = format!("dsplit|{}|{}x{}x{}x{}x{}", self.g.cache_key, nb, dims[0], dims[1], dims[2], dims[3]);
+            if let Some(v) = tuning_get(&dkey).and_then(|s| s.parse::<u8>().ok()) {
+                self.dsplit = v != 0;
+            } else {
+                let (old, new) = self.race("split guesser attention", &move |g| g.draft_attn(a, dims[3], nb, dims, false), &move |g| g.draft_attn(a, dims[3], nb, dims, true))?;
+                self.dsplit = new < old;
+                tuning_put(&dkey, if self.dsplit { "1" } else { "0" });
+            }
         }
         Ok(())
     }
@@ -4010,7 +4411,7 @@ impl GpuModel {
         let total = crate::os::memory_status().map(|m| m.total).unwrap_or(0);
         let reserve = (total / 6).max(3 << 30);
         let next = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let workers = std::env::var("LMX_WARMT").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(1);
+        let workers = std::env::var("LMX_WARMT").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(2);
         let t0 = Instant::now();
         let handles: Vec<_> = (0..workers)
             .map(|w| {

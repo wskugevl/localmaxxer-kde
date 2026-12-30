@@ -23,12 +23,12 @@ layout(push_constant) uniform P {
     uint y_stride;
 } p;
 
-const uint NT = 8u;
+layout(constant_id = 0) const uint NT = 8u;
 const uint RPS = 256u / LPR;
 const uint CL = LPR < 32u ? LPR : 32u;
 const uint CPR = LPR / CL;
 
-shared float red[(256u / CL) * NT];
+shared float red[(256u / CL) * 8u];
 
 void main() {
     uint tid = gl_LocalInvocationID.x;

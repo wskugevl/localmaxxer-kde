@@ -1,0 +1,113 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_control_flow_attributes : require
+
+layout(local_size_x = 256) in;
+
+layout(constant_id = 0) const uint KD = 6u;
+
+#include "tile.glsl"
+#include "xint8.glsl"
+
+layout(push_constant) uniform P {
+    U32 tab;
+    F32 hh;
+    F32 y;
+    U32 cnt;
+    uint cols;
+    uint rows;
+    uint n_exp;
+    uint dyn;
+    U32 grid;
+    uint kind;
+    F32 eb;
+    uint oai;
+    uint lne;
+} p;
+
+const uint R = 4u;
+const uint G = 4u;
+const uint PC = 192u;
+
+shared uint xq[PC * 8u];
+shared float xd[PC];
+shared float xs_sum[PC];
+shared float red[256u * R];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    bool sub = gl_SubgroupSize <= 64u;
+    uint upg = sub ? 64u / gl_SubgroupSize : 64u;
+    uint unit = sub ? gl_SubgroupID : tid;
+    uint grp = unit / upg;
+    uint lane = sub ? (unit % upg) * gl_SubgroupSize + gl_SubgroupInvocationID : (tid & 63u);
+    uint n_exp = min(p.dyn != 0u ? p.cnt.v[0] : p.n_exp, 8u);
+    uint nsub = p.cols >> 5;
+    uint total = n_exp * nsub;
+    uint r0 = gl_WorkGroupID.x * (G * R) + grp * R;
+    float acc[R];
+    [[unroll]] for (uint r = 0u; r < R; r++) acc[r] = 0.0;
+    uint lane8 = tid & 7u;
+    for (uint c0 = 0u; c0 < total; c0 += PC) {
+        uint cn = min(PC, total - c0);
+        for (uint fl = tid >> 3; fl < cn; fl += 32u) {
+            uint f = c0 + fl;
+            uint e = f / nsub;
+            uint j = f - e * nsub;
+            float we = uintBitsToFloat(p.tab.v[e * 8u + 7u]);
+            uint hb = e * p.cols + j * 32u + lane8 * 4u;
+            float v0 = p.hh.v[hb];
+            float v1 = p.hh.v[hb + 1u];
+            float v2 = p.hh.v[hb + 2u];
+            float v3 = p.hh.v[hb + 3u];
+            float amax = subgroupClusteredMax(max(max(abs(v0), abs(v1)), max(abs(v2), abs(v3))), 8u);
+            float dd = amax / 127.0;
+            float inv = dd > 0.0 ? 1.0 / dd : 0.0;
+            uint word = (uint(clamp(int(round(v0 * inv)), -127, 127)) & 0xFFu)
+                      | ((uint(clamp(int(round(v1 * inv)), -127, 127)) & 0xFFu) << 8u)
+                      | ((uint(clamp(int(round(v2 * inv)), -127, 127)) & 0xFFu) << 16u)
+                      | ((uint(clamp(int(round(v3 * inv)), -127, 127)) & 0xFFu) << 24u);
+            xq[fl * 8u + lane8] = word;
+            if (lane8 == 0u) xd[fl] = we * dd;
+            if (KD == 3u) {
+                float sm = subgroupClusteredAdd(v0 + v1 + v2 + v3, 8u);
+                if (lane8 == 0u) xs_sum[fl] = we * sm;
+            }
+        }
+        barrier();
+        for (uint fl = lane; fl < cn; fl += 64u) {
+            uint f = c0 + fl;
+            uint e = f / nsub;
+            uint j = f - e * nsub;
+            U32 dw = U32(uvec2(p.tab.v[e * 8u + 4u], p.tab.v[e * 8u + 5u]));
+            uint q[8];
+            [[unroll]] for (uint k = 0u; k < 8u; k++) q[k] = xq[fl * 8u + k];
+            float d = xd[fl];
+            float sm = KD == 3u ? xs_sum[fl] : 0.0;
+            [[unroll]] for (uint r = 0u; r < R; r++) {
+                uint row = r0 + r;
+                if (row < p.rows) acc[r] += xsub_i8(KD, dw, p.grid, row, p.cols, j, q, d, sm);
+            }
+        }
+        if (c0 + PC < total) barrier();
+    }
+    [[unroll]] for (uint r = 0u; r < R; r++) {
+        float t = sub ? subgroupAdd(acc[r]) : acc[r];
+        if (!sub || gl_SubgroupInvocationID == 0u) red[unit * R + r] = t;
+    }
+    barrier();
+    if (lane < R) {
+        uint row = r0 + lane;
+        if (row < p.rows) {
+            float s = 0.0;
+            for (uint i = 0u; i < upg; i++) s += red[(grp * upg + i) * R + lane];
+            p.y.v[row] = s;
+        }
+    }
+}

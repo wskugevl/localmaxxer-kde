@@ -148,7 +148,7 @@ pub fn warm(engine: std::sync::Weak<Engine>) {
         let Some(e) = engine.upgrade() else { return };
         let mut gpu = e.gpu.lock().unwrap_or_else(|p| p.into_inner());
         let Some(st) = gpu.as_mut() else { return };
-        let filled = st.model.warm_step(24).unwrap_or(0);
+        let filled = st.model.warm_step(64).unwrap_or(0);
         total += filled;
         if filled == 0 {
             st.model.start_warm_reported();
@@ -157,7 +157,7 @@ pub fn warm(engine: std::sync::Weak<Engine>) {
         }
         drop(gpu);
         drop(e);
-        std::thread::sleep(std::time::Duration::from_millis(2));
+        std::thread::yield_now();
     }
 }
 

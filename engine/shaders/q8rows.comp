@@ -1,13 +1,16 @@
 #version 460
 #extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_KHR_shader_subgroup_basic : require
 
 layout(local_size_x = 64) in;
 
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer RF32 { float v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32 { uint v[]; };
 
 layout(push_constant) uniform P {
-    F32 x;
+    RF32 x;
     U32 q;
     F32 d;
     F32 s;
@@ -17,30 +20,30 @@ layout(push_constant) uniform P {
 } p;
 
 void main() {
-    uint i = gl_GlobalInvocationID.x;
-    if (i >= p.total) return;
+    uint gid = gl_GlobalInvocationID.x;
+    uint blk = gid >> 3;
+    if (blk >= p.total) return;
+    uint lane8 = gid & 7u;
     uint nb = p.cols / 32u;
-    uint r = i / nb;
-    uint b = i - r * nb;
-    uint base = r * p.x_stride + b * 32u;
-    float amax = 0.0;
-    float sum = 0.0;
-    for (uint k = 0u; k < 32u; k++) {
-        float v = p.x.v[base + k];
-        amax = max(amax, abs(v));
-        sum += v;
-    }
+    uint r = blk / nb;
+    uint b = blk - r * nb;
+    uint base = r * p.x_stride + b * 32u + lane8 * 4u;
+    float v0 = p.x.v[base];
+    float v1 = p.x.v[base + 1u];
+    float v2 = p.x.v[base + 2u];
+    float v3 = p.x.v[base + 3u];
+    float lmax = max(max(abs(v0), abs(v1)), max(abs(v2), abs(v3)));
+    float amax = subgroupClusteredMax(lmax, 8u);
+    float sum = subgroupClusteredAdd(v0 + v1 + v2 + v3, 8u);
     float dd = amax / 127.0;
     float inv = dd > 0.0 ? 1.0 / dd : 0.0;
-    uint qb = r * (p.cols / 4u) + b * 8u;
-    for (uint w = 0u; w < 8u; w++) {
-        uint word = 0u;
-        for (uint e = 0u; e < 4u; e++) {
-            int q = clamp(int(round(p.x.v[base + 4u * w + e] * inv)), -127, 127);
-            word |= (uint(q) & 0xFFu) << (8u * e);
-        }
-        p.q.v[qb + w] = word;
+    uint word = (uint(clamp(int(round(v0 * inv)), -127, 127)) & 0xFFu)
+              | ((uint(clamp(int(round(v1 * inv)), -127, 127)) & 0xFFu) << 8u)
+              | ((uint(clamp(int(round(v2 * inv)), -127, 127)) & 0xFFu) << 16u)
+              | ((uint(clamp(int(round(v3 * inv)), -127, 127)) & 0xFFu) << 24u);
+    p.q.v[r * (p.cols / 4u) + b * 8u + lane8] = word;
+    if (lane8 == 0u) {
+        p.d.v[blk] = dd;
+        p.s.v[blk] = sum;
     }
-    p.d.v[i] = dd;
-    p.s.v[i] = sum;
 }

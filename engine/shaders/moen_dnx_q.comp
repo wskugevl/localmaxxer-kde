@@ -1,0 +1,110 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_control_flow_attributes : require
+
+layout(local_size_x = 256) in;
+
+layout(constant_id = 0) const uint KD = 6u;
+
+#include "tile.glsl"
+#include "xint8.glsl"
+
+layout(push_constant) uniform P {
+    U32 tab;
+    F32 hh;
+    F32 o;
+    F32 pw;
+    uint cols;
+    uint rows;
+    U32 grid;
+    uint kind;
+    F32 eb;
+    uint oai;
+    uint lne;
+} p;
+
+shared uint xq[8u * 16u * 8u];
+shared float xd[8u * 16u];
+shared float xs_sum[8u * 16u];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint tb = gl_WorkGroupID.y * 8u;
+    uint pc = min(p.tab.v[tb + 7u] & 0xFFFFu, 8u);
+    if (pc == 0u) return;
+    U32 dw = U32(uvec2(p.tab.v[tb + 4u], p.tab.v[tb + 5u]));
+    uint ps = p.tab.v[tb + 6u];
+    uint lr = tid >> 4;
+    uint jl = tid & 15u;
+    uint row = gl_WorkGroupID.x * 16u + lr;
+    float acc[8];
+    [[unroll]] for (uint t = 0u; t < 8u; t++) acc[t] = 0.0;
+    uint nsub = p.cols >> 5;
+    uint lane8 = tid & 7u;
+    for (uint j0 = 0u; j0 < nsub; j0 += 16u) {
+        uint jn = min(16u, nsub - j0);
+        uint nblk = pc * jn;
+        for (uint tl = tid >> 3; tl < nblk; tl += 32u) {
+            uint t = tl / jn;
+            uint l = tl - t * jn;
+            uint hb = (ps + t) * p.cols + (j0 + l) * 32u + lane8 * 4u;
+            float v0 = p.hh.v[hb];
+            float v1 = p.hh.v[hb + 1u];
+            float v2 = p.hh.v[hb + 2u];
+            float v3 = p.hh.v[hb + 3u];
+            float amax = subgroupClusteredMax(max(max(abs(v0), abs(v1)), max(abs(v2), abs(v3))), 8u);
+            float dd = amax / 127.0;
+            float inv = dd > 0.0 ? 1.0 / dd : 0.0;
+            uint word = (uint(clamp(int(round(v0 * inv)), -127, 127)) & 0xFFu)
+                      | ((uint(clamp(int(round(v1 * inv)), -127, 127)) & 0xFFu) << 8u)
+                      | ((uint(clamp(int(round(v2 * inv)), -127, 127)) & 0xFFu) << 16u)
+                      | ((uint(clamp(int(round(v3 * inv)), -127, 127)) & 0xFFu) << 24u);
+            uint slot = t * 16u + l;
+            xq[slot * 8u + lane8] = word;
+            if (lane8 == 0u) xd[slot] = dd;
+            if (KD == 3u) {
+                float sm = subgroupClusteredAdd(v0 + v1 + v2 + v3, 8u);
+                if (lane8 == 0u) xs_sum[slot] = sm;
+            }
+        }
+        barrier();
+        if (row < p.rows && jl < jn) {
+            uint j = j0 + jl;
+            uint wq[8];
+            float sc0;
+            float sc1;
+            float mn;
+            xdec32_i8(KD, dw, p.grid, row, p.cols, j, wq, sc0, sc1, mn);
+            [[unroll]] for (uint t = 0u; t < 8u; t++) {
+                if (t >= pc) break;
+                uint slot = t * 16u + jl;
+                uint base = slot * 8u;
+                int d0 = dotPacked4x8EXT(int(wq[0]), int(xq[base]))
+                       + dotPacked4x8EXT(int(wq[1]), int(xq[base + 1u]))
+                       + dotPacked4x8EXT(int(wq[2]), int(xq[base + 2u]))
+                       + dotPacked4x8EXT(int(wq[3]), int(xq[base + 3u]));
+                int d1 = dotPacked4x8EXT(int(wq[4]), int(xq[base + 4u]))
+                       + dotPacked4x8EXT(int(wq[5]), int(xq[base + 5u]))
+                       + dotPacked4x8EXT(int(wq[6]), int(xq[base + 6u]))
+                       + dotPacked4x8EXT(int(wq[7]), int(xq[base + 7u]));
+                float val = xd[slot] * (sc0 * float(d0) + sc1 * float(d1));
+                if (KD == 3u) val -= mn * xs_sum[slot];
+                acc[t] += val;
+            }
+        }
+        if (j0 + 16u < nsub) barrier();
+    }
+    [[unroll]] for (uint t = 0u; t < 8u; t++) {
+        if (t >= pc) break;
+        float s = subgroupClusteredAdd(acc[t], 16u);
+        if (jl == 0u && row < p.rows) {
+            uint pi = ps + t;
+            p.o.v[pi * p.rows + row] = p.pw.v[pi] * s;
+        }
+    }
+}

@@ -1,0 +1,341 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_control_flow_attributes : require
+
+layout(local_size_x = 128) in;
+
+layout(constant_id = 0) const uint KTYPE = 5u;
+layout(constant_id = 1) const uint LPR = 32u;
+layout(constant_id = 2) const uint PASSES = 1u;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32 { uint v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer U4 { uvec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float v[]; };
+
+layout(push_constant) uniform P {
+    U32 w;
+    U32 xq;
+    F32 xd;
+    F32 xs;
+    F32 y;
+    uint cols;
+    uint rows;
+    uint n_tok;
+    uint y_stride;
+} p;
+
+const uint RPS = 128u / LPR;
+
+uint scb4(uvec4 h, uint b) {
+    uint wv = b < 4u ? h.y : (b < 8u ? h.z : h.w);
+    return (wv >> (8u * (b & 3u))) & 0xFFu;
+}
+
+int sum16_u4(uvec4 v) {
+    return (dotPacked4x8EXT(0x01010101, int(v.x))
+          + dotPacked4x8EXT(0x01010101, int(v.y))
+          + dotPacked4x8EXT(0x01010101, int(v.z))
+          + dotPacked4x8EXT(0x01010101, int(v.w))) << 5;
+}
+
+int dot_u4(uvec4 a, uvec4 b) {
+    return dotPacked4x8EXT(int(a.x), int(b.x))
+         + dotPacked4x8EXT(int(a.y), int(b.y))
+         + dotPacked4x8EXT(int(a.z), int(b.z))
+         + dotPacked4x8EXT(int(a.w), int(b.w));
+}
+
+float q6_sb0(uint u, uint hs, uint lo, uvec4 xa0, uvec4 xb0, uvec4 xa1, uvec4 xb1, float xd0, float xd1, int s0a, int s0b, int s1a, int s1b) {
+    uint la = u + 16u * hs + 8u * lo;
+    uint ha = u + 32u + 8u * hs;
+    uint sw0 = p.w.v[u + 48u + 2u * hs];
+    uint sw1 = p.w.v[u + 49u + 2u * hs];
+    float d = unpackHalf2x16(p.w.v[u + 52u]).x;
+    int off = int(lo) * 16;
+    float sc00 = float(bitfieldExtract(int(sw0), off, 8));
+    float sc01 = float(bitfieldExtract(int(sw0), off + 8, 8));
+    float sc10 = float(bitfieldExtract(int(sw1), off, 8));
+    float sc11 = float(bitfieldExtract(int(sw1), off + 8, 8));
+    uint hsh = 2u * lo;
+
+    uint ql0 = p.w.v[la + 0u], ql1 = p.w.v[la + 1u], ql2 = p.w.v[la + 2u], ql3 = p.w.v[la + 3u];
+    uint qh0 = p.w.v[ha + 0u], qh1 = p.w.v[ha + 1u], qh2 = p.w.v[ha + 2u], qh3 = p.w.v[ha + 3u];
+    uint hs0 = qh0 >> hsh, hs1 = qh1 >> hsh, hs2 = qh2 >> hsh, hs3 = qh3 >> hsh;
+    uvec4 u0a = uvec4(
+        (ql0 & 0x0F0F0F0Fu) | ((hs0 & 0x03030303u) << 4u),
+        (ql1 & 0x0F0F0F0Fu) | ((hs1 & 0x03030303u) << 4u),
+        (ql2 & 0x0F0F0F0Fu) | ((hs2 & 0x03030303u) << 4u),
+        (ql3 & 0x0F0F0F0Fu) | ((hs3 & 0x03030303u) << 4u)
+    );
+    uvec4 u1a = uvec4(
+        ((ql0 >> 4u) & 0x0F0F0F0Fu) | (hs0 & 0x30303030u),
+        ((ql1 >> 4u) & 0x0F0F0F0Fu) | (hs1 & 0x30303030u),
+        ((ql2 >> 4u) & 0x0F0F0F0Fu) | (hs2 & 0x30303030u),
+        ((ql3 >> 4u) & 0x0F0F0F0Fu) | (hs3 & 0x30303030u)
+    );
+    int dp0a = dot_u4(u0a, xa0) - s0a;
+    int dp1a = dot_u4(u1a, xa1) - s1a;
+
+    uint ql4 = p.w.v[la + 4u], ql5 = p.w.v[la + 5u], ql6 = p.w.v[la + 6u], ql7 = p.w.v[la + 7u];
+    uint qh4 = p.w.v[ha + 4u], qh5 = p.w.v[ha + 5u], qh6 = p.w.v[ha + 6u], qh7 = p.w.v[ha + 7u];
+    uint hs4 = qh4 >> hsh, hs5 = qh5 >> hsh, hs6 = qh6 >> hsh, hs7 = qh7 >> hsh;
+    uvec4 u0b = uvec4(
+        (ql4 & 0x0F0F0F0Fu) | ((hs4 & 0x03030303u) << 4u),
+        (ql5 & 0x0F0F0F0Fu) | ((hs5 & 0x03030303u) << 4u),
+        (ql6 & 0x0F0F0F0Fu) | ((hs6 & 0x03030303u) << 4u),
+        (ql7 & 0x0F0F0F0Fu) | ((hs7 & 0x03030303u) << 4u)
+    );
+    uvec4 u1b = uvec4(
+        ((ql4 >> 4u) & 0x0F0F0F0Fu) | (hs4 & 0x30303030u),
+        ((ql5 >> 4u) & 0x0F0F0F0Fu) | (hs5 & 0x30303030u),
+        ((ql6 >> 4u) & 0x0F0F0F0Fu) | (hs6 & 0x30303030u),
+        ((ql7 >> 4u) & 0x0F0F0F0Fu) | (hs7 & 0x30303030u)
+    );
+    int dp0b = dot_u4(u0b, xb0) - s0b;
+    int dp1b = dot_u4(u1b, xb1) - s1b;
+
+    return d * (xd0 * (sc00 * float(dp0a) + sc01 * float(dp0b))
+              + xd1 * (sc10 * float(dp1a) + sc11 * float(dp1b)));
+}
+
+float q6_sb1(uint u, uint hs, uint lo, uvec4 xa0, uvec4 xb0, uvec4 xa1, uvec4 xb1, float xd0, float xd1, int s0a, int s0b, int s1a, int s1b) {
+    uint la = u + 52u + 16u * hs + 8u * lo;
+    uint ha = u + 84u + 8u * hs;
+    uint sw0 = p.w.v[u + 100u + 2u * hs + lo];
+    uint sw1 = p.w.v[u + 101u + 2u * hs + lo];
+    float d = unpackHalf2x16(p.w.v[u + 104u]).y;
+    int off = int(1u - lo) * 16;
+    float sc00 = float(bitfieldExtract(int(sw0), off, 8));
+    float sc01 = float(bitfieldExtract(int(sw0), off + 8, 8));
+    float sc10 = float(bitfieldExtract(int(sw1), off, 8));
+    float sc11 = float(bitfieldExtract(int(sw1), off + 8, 8));
+    uint hsh = 2u * lo;
+
+    uint qlp = p.w.v[la + 0u];
+    uint qhp = p.w.v[ha + 0u];
+    uint ql1 = p.w.v[la + 1u], ql2 = p.w.v[la + 2u], ql3 = p.w.v[la + 3u], ql4 = p.w.v[la + 4u];
+    uint qh1 = p.w.v[ha + 1u], qh2 = p.w.v[ha + 2u], qh3 = p.w.v[ha + 3u], qh4 = p.w.v[ha + 4u];
+    uint wl0 = (qlp >> 16u) | (ql1 << 16u);
+    uint wl1 = (ql1 >> 16u) | (ql2 << 16u);
+    uint wl2 = (ql2 >> 16u) | (ql3 << 16u);
+    uint wl3 = (ql3 >> 16u) | (ql4 << 16u);
+    uint wh0 = ((qhp >> 16u) | (qh1 << 16u)) >> hsh;
+    uint wh1 = ((qh1 >> 16u) | (qh2 << 16u)) >> hsh;
+    uint wh2 = ((qh2 >> 16u) | (qh3 << 16u)) >> hsh;
+    uint wh3 = ((qh3 >> 16u) | (qh4 << 16u)) >> hsh;
+    uvec4 u0a = uvec4(
+        (wl0 & 0x0F0F0F0Fu) | ((wh0 & 0x03030303u) << 4u),
+        (wl1 & 0x0F0F0F0Fu) | ((wh1 & 0x03030303u) << 4u),
+        (wl2 & 0x0F0F0F0Fu) | ((wh2 & 0x03030303u) << 4u),
+        (wl3 & 0x0F0F0F0Fu) | ((wh3 & 0x03030303u) << 4u)
+    );
+    uvec4 u1a = uvec4(
+        ((wl0 >> 4u) & 0x0F0F0F0Fu) | (wh0 & 0x30303030u),
+        ((wl1 >> 4u) & 0x0F0F0F0Fu) | (wh1 & 0x30303030u),
+        ((wl2 >> 4u) & 0x0F0F0F0Fu) | (wh2 & 0x30303030u),
+        ((wl3 >> 4u) & 0x0F0F0F0Fu) | (wh3 & 0x30303030u)
+    );
+    int dp0a = dot_u4(u0a, xa0) - s0a;
+    int dp1a = dot_u4(u1a, xa1) - s1a;
+
+    uint ql5 = p.w.v[la + 5u], ql6 = p.w.v[la + 6u], ql7 = p.w.v[la + 7u], ql8 = p.w.v[la + 8u];
+    uint qh5 = p.w.v[ha + 5u], qh6 = p.w.v[ha + 6u], qh7 = p.w.v[ha + 7u], qh8 = p.w.v[ha + 8u];
+    uint wl4 = (ql4 >> 16u) | (ql5 << 16u);
+    uint wl5 = (ql5 >> 16u) | (ql6 << 16u);
+    uint wl6 = (ql6 >> 16u) | (ql7 << 16u);
+    uint wl7 = (ql7 >> 16u) | (ql8 << 16u);
+    uint wh4 = ((qh4 >> 16u) | (qh5 << 16u)) >> hsh;
+    uint wh5 = ((qh5 >> 16u) | (qh6 << 16u)) >> hsh;
+    uint wh6 = ((qh6 >> 16u) | (qh7 << 16u)) >> hsh;
+    uint wh7 = ((qh7 >> 16u) | (qh8 << 16u)) >> hsh;
+    uvec4 u0b = uvec4(
+        (wl4 & 0x0F0F0F0Fu) | ((wh4 & 0x03030303u) << 4u),
+        (wl5 & 0x0F0F0F0Fu) | ((wh5 & 0x03030303u) << 4u),
+        (wl6 & 0x0F0F0F0Fu) | ((wh6 & 0x03030303u) << 4u),
+        (wl7 & 0x0F0F0F0Fu) | ((wh7 & 0x03030303u) << 4u)
+    );
+    uvec4 u1b = uvec4(
+        ((wl4 >> 4u) & 0x0F0F0F0Fu) | (wh4 & 0x30303030u),
+        ((wl5 >> 4u) & 0x0F0F0F0Fu) | (wh5 & 0x30303030u),
+        ((wl6 >> 4u) & 0x0F0F0F0Fu) | (wh6 & 0x30303030u),
+        ((wl7 >> 4u) & 0x0F0F0F0Fu) | (wh7 & 0x30303030u)
+    );
+    int dp0b = dot_u4(u0b, xb0) - s0b;
+    int dp1b = dot_u4(u1b, xb1) - s1b;
+
+    return d * (xd0 * (sc00 * float(dp0a) + sc01 * float(dp0b))
+              + xd1 * (sc10 * float(dp1a) + sc11 * float(dp1b)));
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint lane = tid & (LPR - 1u);
+    uint rj = tid / LPR;
+    uint p_idx = lane & 3u;
+    U4 xq4 = U4(p.xq);
+    U4 w4 = U4(p.w);
+    uint steps = (p.rows + RPS - 1u) / RPS;
+
+    if (KTYPE == 4u || KTYPE == 5u) {
+        uint sb0 = lane >> 2;
+        uint s0 = p_idx * 2u;
+        uint s1 = s0 + 1u;
+        uint sb_stride = LPR >> 2;
+        uint nsb = p.cols >> 8;
+
+        uvec4 x0a = uvec4(0u), x0b = uvec4(0u), x1a = uvec4(0u), x1b = uvec4(0u);
+        float xd0 = 0.0, xd1 = 0.0, xs0 = 0.0, xs1 = 0.0;
+        if (PASSES == 1u) {
+            uint b0 = sb0 * 8u + s0;
+            uint b1 = b0 + 1u;
+            x0a = xq4.v[b0 * 2u];
+            x0b = xq4.v[b0 * 2u + 1u];
+            x1a = xq4.v[b1 * 2u];
+            x1b = xq4.v[b1 * 2u + 1u];
+            xd0 = p.xd.v[b0];
+            xd1 = p.xd.v[b1];
+            xs0 = p.xs.v[b0];
+            xs1 = p.xs.v[b1];
+        }
+
+        for (uint st = gl_WorkGroupID.x; st < steps; st += gl_NumWorkGroups.x) {
+            uint row = st * RPS + rj;
+            float acc = 0.0;
+            if (row < p.rows) {
+                [[unroll]] for (uint pa = 0u; pa < PASSES; pa++) {
+                    uint sb = sb0 + pa * sb_stride;
+                    if (PASSES > 1u) {
+                        uint b0 = sb * 8u + s0;
+                        uint b1 = b0 + 1u;
+                        x0a = xq4.v[b0 * 2u];
+                        x0b = xq4.v[b0 * 2u + 1u];
+                        x1a = xq4.v[b1 * 2u];
+                        x1b = xq4.v[b1 * 2u + 1u];
+                        xd0 = p.xd.v[b0];
+                        xd1 = p.xd.v[b1];
+                        xs0 = p.xs.v[b0];
+                        xs1 = p.xs.v[b1];
+                    }
+                    uint base = row * (nsb * (KTYPE == 4u ? 36u : 44u)) + sb * (KTYPE == 4u ? 36u : 44u);
+                    uvec4 h = w4.v[base >> 2];
+                    vec2 dm = unpackHalf2x16(h.x);
+                    uint scv0, mn0, scv1, mn1;
+                    if (p_idx < 2u) {
+                        scv0 = scb4(h, s0) & 63u;
+                        mn0  = scb4(h, s0 + 4u) & 63u;
+                        scv1 = scb4(h, s1) & 63u;
+                        mn1  = scb4(h, s1 + 4u) & 63u;
+                    } else {
+                        scv0 = (scb4(h, s0 + 4u) & 0xFu) | ((scb4(h, s0 - 4u) >> 6u) << 4u);
+                        mn0  = (scb4(h, s0 + 4u) >> 4u) | ((scb4(h, s0) >> 6u) << 4u);
+                        scv1 = (scb4(h, s1 + 4u) & 0xFu) | ((scb4(h, s1 - 4u) >> 6u) << 4u);
+                        mn1  = (scb4(h, s1 + 4u) >> 4u) | ((scb4(h, s1) >> 6u) << 4u);
+                    }
+                    if (KTYPE == 4u) {
+                        uint qi = (base + 4u + 8u * p_idx) >> 2;
+                        uvec4 q0 = w4.v[qi];
+                        uvec4 q1 = w4.v[qi + 1u];
+                        uvec4 lo0 = q0 & uvec4(0x0F0F0F0Fu);
+                        uvec4 lo1 = q1 & uvec4(0x0F0F0F0Fu);
+                        uvec4 hi0 = (q0 >> 4u) & uvec4(0x0F0F0F0Fu);
+                        uvec4 hi1 = (q1 >> 4u) & uvec4(0x0F0F0F0Fu);
+                        int dp0 = dot_u4(lo0, x0a) + dot_u4(lo1, x0b);
+                        int dp1 = dot_u4(hi0, x1a) + dot_u4(hi1, x1b);
+                        acc += float(dp0) * (dm.x * float(scv0) * xd0) - (dm.y * float(mn0)) * xs0
+                             + float(dp1) * (dm.x * float(scv1) * xd1) - (dm.y * float(mn1)) * xs1;
+                    } else {
+                        uint hi = (base + 4u) >> 2;
+                        uvec4 hb0 = w4.v[hi] >> s0;
+                        uvec4 hb1 = w4.v[hi + 1u] >> s0;
+                        uint qi = (base + 12u + 8u * p_idx) >> 2;
+                        uvec4 q0 = w4.v[qi];
+                        uvec4 q1 = w4.v[qi + 1u];
+                        uvec4 lo0 = (q0 & uvec4(0x0F0F0F0Fu)) | ((hb0 & uvec4(0x01010101u)) << 4u);
+                        uvec4 lo1 = (q1 & uvec4(0x0F0F0F0Fu)) | ((hb1 & uvec4(0x01010101u)) << 4u);
+                        uvec4 hi0 = ((q0 >> 4u) & uvec4(0x0F0F0F0Fu)) | ((hb0 & uvec4(0x02020202u)) << 3u);
+                        uvec4 hi1 = ((q1 >> 4u) & uvec4(0x0F0F0F0Fu)) | ((hb1 & uvec4(0x02020202u)) << 3u);
+                        int dp0 = dot_u4(lo0, x0a) + dot_u4(lo1, x0b);
+                        int dp1 = dot_u4(hi0, x1a) + dot_u4(hi1, x1b);
+                        acc += float(dp0) * (dm.x * float(scv0) * xd0) - (dm.y * float(mn0)) * xs0
+                             + float(dp1) * (dm.x * float(scv1) * xd1) - (dm.y * float(mn1)) * xs1;
+                    }
+                }
+            }
+            if (LPR == 8u) acc = subgroupClusteredAdd(acc, 8u);
+            else if (LPR == 16u) acc = subgroupClusteredAdd(acc, 16u);
+            else acc = subgroupClusteredAdd(acc, 32u);
+            if (lane == 0u && row < p.rows) {
+                p.y.v[row] = acc;
+            }
+        }
+    } else {
+        uint pair0 = lane >> 2;
+        uint hs = p_idx >> 1;
+        uint lo = p_idx & 1u;
+        uint pair_stride = LPR >> 2;
+        uint npairs = p.cols >> 9;
+
+        uvec4 x00a = uvec4(0u), x00b = uvec4(0u), x01a = uvec4(0u), x01b = uvec4(0u);
+        uvec4 x10a = uvec4(0u), x10b = uvec4(0u), x11a = uvec4(0u), x11b = uvec4(0u);
+        float xd00 = 0.0, xd01 = 0.0, xd10 = 0.0, xd11 = 0.0;
+        int s00a = 0, s00b = 0, s01a = 0, s01b = 0;
+        int s10a = 0, s10b = 0, s11a = 0, s11b = 0;
+
+        if (PASSES == 1u) {
+            uint b00 = (pair0 * 2u) * 8u + hs * 4u + lo;
+            uint b01 = b00 + 2u;
+            uint b10 = b00 + 8u;
+            uint b11 = b01 + 8u;
+            x00a = xq4.v[b00 * 2u]; x00b = xq4.v[b00 * 2u + 1u];
+            x01a = xq4.v[b01 * 2u]; x01b = xq4.v[b01 * 2u + 1u];
+            x10a = xq4.v[b10 * 2u]; x10b = xq4.v[b10 * 2u + 1u];
+            x11a = xq4.v[b11 * 2u]; x11b = xq4.v[b11 * 2u + 1u];
+            xd00 = p.xd.v[b00]; xd01 = p.xd.v[b01];
+            xd10 = p.xd.v[b10]; xd11 = p.xd.v[b11];
+            s00a = sum16_u4(x00a); s00b = sum16_u4(x00b);
+            s01a = sum16_u4(x01a); s01b = sum16_u4(x01b);
+            s10a = sum16_u4(x10a); s10b = sum16_u4(x10b);
+            s11a = sum16_u4(x11a); s11b = sum16_u4(x11b);
+        }
+
+        for (uint st = gl_WorkGroupID.x; st < steps; st += gl_NumWorkGroups.x) {
+            uint row = st * RPS + rj;
+            float acc = 0.0;
+            if (row < p.rows) {
+                [[unroll]] for (uint pa = 0u; pa < PASSES; pa++) {
+                    uint pair = pair0 + pa * pair_stride;
+                    if (PASSES > 1u) {
+                        uint b00 = (pair * 2u) * 8u + hs * 4u + lo;
+                        uint b01 = b00 + 2u;
+                        uint b10 = b00 + 8u;
+                        uint b11 = b01 + 8u;
+                        x00a = xq4.v[b00 * 2u]; x00b = xq4.v[b00 * 2u + 1u];
+                        x01a = xq4.v[b01 * 2u]; x01b = xq4.v[b01 * 2u + 1u];
+                        x10a = xq4.v[b10 * 2u]; x10b = xq4.v[b10 * 2u + 1u];
+                        x11a = xq4.v[b11 * 2u]; x11b = xq4.v[b11 * 2u + 1u];
+                        xd00 = p.xd.v[b00]; xd01 = p.xd.v[b01];
+                        xd10 = p.xd.v[b10]; xd11 = p.xd.v[b11];
+                        s00a = sum16_u4(x00a); s00b = sum16_u4(x00b);
+                        s01a = sum16_u4(x01a); s01b = sum16_u4(x01b);
+                        s10a = sum16_u4(x10a); s10b = sum16_u4(x10b);
+                        s11a = sum16_u4(x11a); s11b = sum16_u4(x11b);
+                    }
+                    uint u = row * (npairs * 105u) + pair * 105u;
+                    acc += q6_sb0(u, hs, lo, x00a, x00b, x01a, x01b, xd00, xd01, s00a, s00b, s01a, s01b);
+                    acc += q6_sb1(u, hs, lo, x10a, x10b, x11a, x11b, xd10, xd11, s10a, s10b, s11a, s11b);
+                }
+            }
+            if (LPR == 4u) acc = subgroupClusteredAdd(acc, 4u);
+            else if (LPR == 8u) acc = subgroupClusteredAdd(acc, 8u);
+            else if (LPR == 16u) acc = subgroupClusteredAdd(acc, 16u);
+            else acc = subgroupClusteredAdd(acc, 32u);
+            if (lane == 0u && row < p.rows) {
+                p.y.v[row] = acc;
+            }
+        }
+    }
+}

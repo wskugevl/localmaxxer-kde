@@ -1,0 +1,124 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_control_flow_attributes : require
+
+layout(local_size_x = 256) in;
+
+layout(constant_id = 0) const uint KG = 5u;
+layout(constant_id = 1) const uint KU = 5u;
+
+#include "tile.glsl"
+#include "xint8.glsl"
+
+layout(push_constant) uniform P {
+    U32 tab;
+    F32 x;
+    F32 hh;
+    U32 cnt;
+    uint cols;
+    uint rows;
+    uint dyn;
+    U32 grid;
+    uint kind;
+    F32 eb;
+    uint oai;
+    uint lne;
+} p;
+
+const uint R = 4u;
+const uint G = 4u;
+const uint XMAX = 3072u;
+
+shared uint xq[(XMAX / 32u) * 8u];
+shared float xd[XMAX / 32u];
+shared float xs_sum[XMAX / 32u];
+shared float red[256u * R * 2u];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint e = gl_WorkGroupID.y;
+    if (p.dyn != 0u && e >= p.cnt.v[0]) return;
+    uint tb = e * 8u;
+    U32 gw = U32(uvec2(p.tab.v[tb], p.tab.v[tb + 1u]));
+    U32 uw = U32(uvec2(p.tab.v[tb + 2u], p.tab.v[tb + 3u]));
+    uint nsub = p.cols >> 5;
+    uint lane8 = tid & 7u;
+    for (uint blk = tid >> 3; blk < nsub; blk += 32u) {
+        uint base = blk * 32u + lane8 * 4u;
+        float v0 = p.x.v[base];
+        float v1 = p.x.v[base + 1u];
+        float v2 = p.x.v[base + 2u];
+        float v3 = p.x.v[base + 3u];
+        float amax = subgroupClusteredMax(max(max(abs(v0), abs(v1)), max(abs(v2), abs(v3))), 8u);
+        float dd = amax / 127.0;
+        float inv = dd > 0.0 ? 1.0 / dd : 0.0;
+        uint word = (uint(clamp(int(round(v0 * inv)), -127, 127)) & 0xFFu)
+                  | ((uint(clamp(int(round(v1 * inv)), -127, 127)) & 0xFFu) << 8u)
+                  | ((uint(clamp(int(round(v2 * inv)), -127, 127)) & 0xFFu) << 16u)
+                  | ((uint(clamp(int(round(v3 * inv)), -127, 127)) & 0xFFu) << 24u);
+        xq[blk * 8u + lane8] = word;
+        if (lane8 == 0u) xd[blk] = dd;
+        if (KG == 3u || KU == 3u) {
+            float sm = subgroupClusteredAdd(v0 + v1 + v2 + v3, 8u);
+            if (lane8 == 0u) xs_sum[blk] = sm;
+        }
+    }
+    barrier();
+    bool sub = gl_SubgroupSize <= 64u;
+    uint upg = sub ? 64u / gl_SubgroupSize : 64u;
+    uint unit = sub ? gl_SubgroupID : tid;
+    uint grp = unit / upg;
+    uint lane = sub ? (unit % upg) * gl_SubgroupSize + gl_SubgroupInvocationID : (tid & 63u);
+    uint r0 = gl_WorkGroupID.x * (G * R) + grp * R;
+    float ag[R];
+    float au[R];
+    [[unroll]] for (uint r = 0u; r < R; r++) {
+        ag[r] = 0.0;
+        au[r] = 0.0;
+    }
+    for (uint j = lane; j < nsub; j += 64u) {
+        uint q[8];
+        [[unroll]] for (uint k = 0u; k < 8u; k++) q[k] = xq[j * 8u + k];
+        float d = xd[j];
+        float sm = (KG == 3u || KU == 3u) ? xs_sum[j] : 0.0;
+        [[unroll]] for (uint r = 0u; r < R; r++) {
+            uint row = r0 + r;
+            if (row < p.rows) {
+                ag[r] += xsub_i8(KG, gw, p.grid, row, p.cols, j, q, d, sm);
+                au[r] += xsub_i8(KU, uw, p.grid, row, p.cols, j, q, d, sm);
+            }
+        }
+    }
+    [[unroll]] for (uint r = 0u; r < R; r++) {
+        float tg = ag[r];
+        float tu = au[r];
+        if (sub) {
+            tg = subgroupAdd(tg);
+            tu = subgroupAdd(tu);
+        }
+        if (!sub || gl_SubgroupInvocationID == 0u) {
+            red[(unit * R + r) * 2u] = tg;
+            red[(unit * R + r) * 2u + 1u] = tu;
+        }
+    }
+    barrier();
+    if (lane < R) {
+        uint row = r0 + lane;
+        if (row < p.rows) {
+            float g = 0.0;
+            float u = 0.0;
+            for (uint i = 0u; i < upg; i++) {
+                uint q = ((grp * upg + i) * R + lane) * 2u;
+                g += red[q];
+                u += red[q + 1u];
+            }
+            p.hh.v[e * p.rows + row] = g / (1.0 + exp(-g)) * u;
+        }
+    }
+}
