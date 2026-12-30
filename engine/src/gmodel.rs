@@ -112,6 +112,44 @@ struct Host {
     brope: usize,
 }
 
+pub fn kv_mode_env(hd: usize) -> u32 {
+    if hd % 64 != 0 || std::env::var("LMX_KVF16").is_ok() {
+        return 0;
+    }
+    match std::env::var("LMX_KVQ").ok().as_deref().map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("f16" | "fp16" | "0") => 0,
+        Some("q8" | "q8_0" | "1") => 1,
+        Some("nvfp4" | "fp4" | "2") | None => 2,
+        _ => 2,
+    }
+}
+
+pub fn kv_mode_name(mode: u32) -> &'static str {
+    match mode {
+        0 => "FP16",
+        1 => "Q8_0",
+        2 => "NVFP4",
+        _ => "Q8_0",
+    }
+}
+
+pub fn kv_row_bytes(nkv: usize, hd: usize, kv_mode: u32) -> usize {
+    match kv_mode {
+        2 => nkv * (hd / 2 + hd / 16),
+        1 => nkv * (hd + hd / 16),
+        _ => nkv * hd * 2,
+    }
+}
+
+/// Ratio of KV cache bytes/token relative to the Q8_0 catalog baseline.
+pub fn kv_budget_scale() -> f64 {
+    match kv_mode_env(256) {
+        0 => 1024.0 / 544.0,
+        1 => 1.0,
+        _ => 288.0 / 544.0,
+    }
+}
+
 pub struct GpuModel {
     pub g: Gpu,
     pub cpu: Arc<Model>,
@@ -158,7 +196,7 @@ pub struct GpuModel {
     streamed: u64,
     kv_pt: usize,
     kv_row: usize,
-    kv_q8: bool,
+    kv_mode: u32,
     kv_page_bytes: u64,
     kv_pages: usize,
     kv_slot: Vec<Vec<usize>>,
@@ -569,8 +607,8 @@ impl GpuModel {
             tp,
             brope: NB * (dm.r + dm.rd + dm.pe + dm.h) + meta_len,
         };
-        let kv_q8 = dm.hd % 64 == 0 && std::env::var("LMX_KVF16").is_err();
-        let kv_row = (0..c.n_layer).map(|l| { let (hd, nkv) = if c.gemma { (c.head_dims[l], c.kv_heads[l]) } else { (dm.hd, dm.nkv) }; if kv_q8 { nkv * (hd + hd / 16) } else { nkv * hd * 2 } }).max().unwrap_or(0);
+        let kv_mode = kv_mode_env(dm.hd);
+        let kv_row = (0..c.n_layer).map(|l| { let (hd, nkv) = if c.gemma { (c.head_dims[l], c.kv_heads[l]) } else { (dm.hd, dm.nkv) }; kv_row_bytes(nkv, hd, kv_mode) }).max().unwrap_or(0);
         let min_slot = (0..c.n_layer).map(|l| cpu.expert_bytes(moe_l(l), 0).iter().map(|p| p.len()).sum::<usize>()).min().unwrap_or(0);
         let kv_pt = ((min_slot.next_multiple_of(256) / (2 * kv_row)) / 4 * 4).max(64);
         let kv_page_bytes = (kv_pt * 2 * kv_row) as u64;
@@ -787,7 +825,7 @@ impl GpuModel {
             exp_cap: cap,
             kv_pt,
             kv_row,
-            kv_q8,
+            kv_mode,
             kv_page_bytes,
             kv_pages: 0,
             kv_slot: Vec::new(),
@@ -971,8 +1009,12 @@ impl GpuModel {
         v
     }
 
+    pub fn kv_name(&self) -> &'static str {
+        kv_mode_name(self.kv_mode)
+    }
+
     pub fn shape(&self, pos: usize) -> Vec<u64> {
-        let mut v = vec![self.kv_pt as u64, self.kv_row as u64, self.kv_q8 as u64, self.drafter.is_some() as u64, self.tap_mode as u64, pos as u64];
+        let mut v = vec![self.kv_pt as u64, self.kv_row as u64, self.kv_mode as u64, self.drafter.is_some() as u64, self.tap_mode as u64, pos as u64];
         v.extend(self.state_bytes.iter().map(|s| s.1));
         v
     }
@@ -1542,7 +1584,7 @@ impl GpuModel {
             .u32(dm.rd as u32)
             .f32(eps)
             .u32(self.kv_pt as u32)
-            .u32(self.kv_q8 as u32)
+            .u32(self.kv_mode)
             .u32((self.w[&format!("blk.{l}.attn_q.weight")].rows == 2 * dm.nh * dm.hd) as u32)
             .u32(donorm as u32)
             .u32(gemma as u32)
@@ -1565,7 +1607,7 @@ impl GpuModel {
             .f32(scale)
             .u32(dm.nh as u32)
             .u32(self.kv_pt as u32)
-            .u32(self.kv_q8 as u32)
+            .u32(self.kv_mode)
             .u32(win as u32)
             .addr(sinks.unwrap_or(q.a))
             .u32(sinks.is_some() as u32);
@@ -1591,7 +1633,7 @@ impl GpuModel {
                 .f32(scale)
                 .u32(nsel as u32)
                 .u32(self.kv_pt as u32)
-                .u32(self.kv_q8 as u32)
+                .u32(self.kv_mode)
                 .u32(wk0 as u32);
             self.g.dispatch2("attn_dec", &p, dm.nh as u32, ns as u32);
             self.g.barrier();
@@ -1920,7 +1962,7 @@ impl GpuModel {
         let dm = self.dm;
         let (q, gate, sel, o, part) = (self.s("q"), self.s("gate"), self.s("sel"), self.s("y2"), self.s("part"));
         let ns = (pos0 + n).min(MAX_KEYS).div_ceil(ATTN_SPLIT);
-        let p = Push::new().addr(q.a).addr(kc).addr(vc).addr(sel.a).addr(part.a).u32((pos0 + 1) as u32).u32(dm.nkv as u32).u32((dm.nh / dm.nkv) as u32).u32(NSEL as u32).f32(scale).u32(dm.nh as u32).u32(self.kv_pt as u32).u32(win as u32).u32(ns as u32);
+        let p = Push::new().addr(q.a).addr(kc).addr(vc).addr(sel.a).addr(part.a).u32((pos0 + 1) as u32).u32(dm.nkv as u32).u32((dm.nh / dm.nkv) as u32).u32(NSEL as u32).f32(scale).u32(dm.nh as u32).u32(self.kv_pt as u32).u32(win as u32).u32(ns as u32).u32(self.kv_mode);
         self.g.dispatch2("attn_part", &p, (n * dm.nkv) as u32, ns as u32);
         self.g.barrier();
         let p = Push::new().addr(part.a).addr(gate.a).addr(o.a).u32(dm.hd as u32).u32(ns as u32).u32(1);
@@ -1972,8 +2014,8 @@ impl GpuModel {
             format!("share|{}|{}x{}x{}|{}_{}_{}|{}|q{}", self.g.cache_key, dm.h, dm.ff, dm.nu, k[0], k[1], k[2], self.use_moen_x(l) as u8, self.moe_q.get(l).copied().unwrap_or(false) as u8)
         });
         let cached_share = share_key.as_deref().and_then(tuning_get).and_then(|s| s.parse::<f32>().ok());
-        let fits = self.idx.is_some() && self.kv_q8 && dm.hd == 256 && dm.nh / dm.nkv <= 8 && !self.cpu.cfg.gemma && self.s("q").a % 16 == 0 && (self.kv_pt * self.kv_row) % 16 == 0 && self.slots.iter().all(|s| s.0 % 16 == 0);
-        let split_key = format!("split|{}|{}x{}x{}|{}", self.g.cache_key, dm.nh, dm.nkv, dm.hd, self.kv_pt);
+        let fits = self.idx.is_some() && self.kv_mode >= 1 && dm.hd == 256 && dm.nh / dm.nkv <= 8 && !self.cpu.cfg.gemma && self.s("q").a % 16 == 0 && (self.kv_pt * self.kv_row) % 16 == 0 && self.slots.iter().all(|s| s.0 % 16 == 0);
+        let split_key = format!("split|{}|{}x{}x{}|{}|kv{}", self.g.cache_key, dm.nh, dm.nkv, dm.hd, self.kv_pt, self.kv_mode);
         let cached_split = if fits && !self.slots.is_empty() { tuning_get(&split_key).and_then(|s| s.parse::<u8>().ok()).map(|v| v != 0) } else { None };
         let need_share = self.share > 0 && dm.nu <= 8 && first_exp.is_some() && cached_share.is_none();
         let need_split = fits && !self.slots.is_empty() && cached_split.is_none();
@@ -2028,12 +2070,12 @@ impl GpuModel {
                 self.g.upload(b, 0, &list)?;
                 both.push(a);
             }
-            let (kc, vc, pt) = (both[0], both[1], self.kv_pt);
+            let (kc, vc, pt, kv_mode) = (both[0], both[1], self.kv_pt, self.kv_mode);
             let (q, gate, sel, o) = (self.s("q").a, self.s("gate").a, self.s("sel").a, self.s("y2").a);
             let scale = 1.0 / (dm.hd as f32).sqrt();
             let pos0 = NSEL * 4 - ZT;
             let (old, new) = self.race("split attention", &move |g| {
-                let p = Push::new().addr(q).addr(gate).addr(kc).addr(vc).addr(sel).addr(o).u32((pos0 + 1) as u32).u32(dm.nkv as u32).u32(dm.hd as u32).u32((dm.nh / dm.nkv) as u32).u32(NSEL as u32).f32(scale).u32(dm.nh as u32).u32(pt as u32).u32(1).u32(0).addr(q).u32(0);
+                let p = Push::new().addr(q).addr(gate).addr(kc).addr(vc).addr(sel).addr(o).u32((pos0 + 1) as u32).u32(dm.nkv as u32).u32(dm.hd as u32).u32((dm.nh / dm.nkv) as u32).u32(NSEL as u32).f32(scale).u32(dm.nh as u32).u32(pt as u32).u32(kv_mode).u32(0).addr(q).u32(0);
                 g.g.dispatch("attn_gqa", &p, (ZT * dm.nkv) as u32);
             }, &move |g| g.split_attn(kc, vc, pos0, ZT, 0, scale))?;
             self.split = new < old;
@@ -4538,6 +4580,52 @@ impl GpuModel {
                 eprintln!("warmed {} experts in {:.1}s", next.load(std::sync::atomic::Ordering::Relaxed).min(order.len()), t0.elapsed().as_secs_f64());
             }
             self.warm_stop.store(false, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fp4_deq(q: u32) -> f32 {
+        let mag = q & 7;
+        let e = mag >> 1;
+        let m = mag & 1;
+        let bits = if mag == 0 { 0 } else if mag == 1 { 126 << 23 } else { ((126 + e) << 23) | (m << 22) };
+        f32::from_bits(bits | ((q & 8) << 28))
+    }
+
+    fn fp4_enc(x: f32) -> u32 {
+        let s = if x < 0.0 { 8 } else { 0 };
+        let a = x.abs();
+        let m = if a < 1.75 {
+            if a < 0.75 { if a < 0.25 { 0 } else { 1 } } else if a < 1.25 { 2 } else { 3 }
+        } else if a < 3.50 {
+            if a < 2.50 { 4 } else { 5 }
+        } else if a < 5.00 {
+            6
+        } else {
+            7
+        };
+        s | m
+    }
+
+    #[test]
+    fn kv_nvfp4_layout_and_e2m1_codes_are_exact() {
+        assert_eq!(kv_row_bytes(2, 256, 0), 1024);
+        assert_eq!(kv_row_bytes(2, 256, 1), 544);
+        assert_eq!(kv_row_bytes(2, 256, 2), 288);
+        assert_eq!(kv_row_bytes(2, 256, 2) % 16, 0);
+        assert_eq!(kv_mode_name(2), "NVFP4");
+
+        let lut = [0.0f32, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0];
+        for (q, &expected) in lut.iter().enumerate() {
+            let v = fp4_deq(q as u32);
+            assert_eq!(v.to_bits(), expected.to_bits(), "mismatch for nibble {q}");
+            if q != 8 {
+                assert_eq!(fp4_enc(expected), q as u32, "encode mismatch for {expected}");
+            }
         }
     }
 }

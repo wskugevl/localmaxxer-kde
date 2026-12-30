@@ -87,6 +87,24 @@ void main() {
                     a0 += qs[ha * QS + 2u * i] * kk.x + qs[ha * QS + 2u * i + 1u] * kk.y;
                     a1 += qs[(ha + 1u) * QS + 2u * i] * kk.x + qs[(ha + 1u) * QS + 2u * i + 1u] * kk.y;
                 }
+            } else if (p.kvq == 2u) {
+                for (uint blk = 0u; blk < p.hd / 16u; blk++) {
+                    uint w0 = kr.v[kb + blk * 2u];
+                    uint w1 = kr.v[kb + blk * 2u + 1u];
+                    vec4 k0 = kv_fp4_4(w0, 0u), k1 = kv_fp4_4(w0, 16u), k2 = kv_fp4_4(w1, 0u), k3 = kv_fp4_4(w1, 16u);
+                    uint qi = blk * 16u;
+                    float b0 = dot(k0, vec4(qs[ha * QS + qi], qs[ha * QS + qi + 1u], qs[ha * QS + qi + 2u], qs[ha * QS + qi + 3u]))
+                             + dot(k1, vec4(qs[ha * QS + qi + 4u], qs[ha * QS + qi + 5u], qs[ha * QS + qi + 6u], qs[ha * QS + qi + 7u]))
+                             + dot(k2, vec4(qs[ha * QS + qi + 8u], qs[ha * QS + qi + 9u], qs[ha * QS + qi + 10u], qs[ha * QS + qi + 11u]))
+                             + dot(k3, vec4(qs[ha * QS + qi + 12u], qs[ha * QS + qi + 13u], qs[ha * QS + qi + 14u], qs[ha * QS + qi + 15u]));
+                    float b1 = dot(k0, vec4(qs[(ha + 1u) * QS + qi], qs[(ha + 1u) * QS + qi + 1u], qs[(ha + 1u) * QS + qi + 2u], qs[(ha + 1u) * QS + qi + 3u]))
+                             + dot(k1, vec4(qs[(ha + 1u) * QS + qi + 4u], qs[(ha + 1u) * QS + qi + 5u], qs[(ha + 1u) * QS + qi + 6u], qs[(ha + 1u) * QS + qi + 7u]))
+                             + dot(k2, vec4(qs[(ha + 1u) * QS + qi + 8u], qs[(ha + 1u) * QS + qi + 9u], qs[(ha + 1u) * QS + qi + 10u], qs[(ha + 1u) * QS + qi + 11u]))
+                             + dot(k3, vec4(qs[(ha + 1u) * QS + qi + 12u], qs[(ha + 1u) * QS + qi + 13u], qs[(ha + 1u) * QS + qi + 14u], qs[(ha + 1u) * QS + qi + 15u]));
+                    float ksc = kv_scale_fp4(kr, kb, p.hd, blk);
+                    a0 += ksc * b0;
+                    a1 += ksc * b1;
+                }
             } else {
                 for (uint blk = 0u; blk < p.hd / 32u; blk++) {
                     float b0 = 0.0;

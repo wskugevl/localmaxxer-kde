@@ -85,6 +85,17 @@ void main() {
                 vec2 kk = unpackHalf2x16(kr.v[kb + i]);
                 s += qv[2u * i] * kk.x + qv[2u * i + 1u] * kk.y;
             }
+        } else if (p.kvq == 2u) {
+            for (uint blk = 0u; blk < p.hd / 16u; blk++) {
+                uint w0 = kr.v[kb + blk * 2u];
+                uint w1 = kr.v[kb + blk * 2u + 1u];
+                uint qi = blk * 16u;
+                float s4 = dot(kv_fp4_4(w0, 0u), vec4(qv[qi], qv[qi + 1u], qv[qi + 2u], qv[qi + 3u]))
+                         + dot(kv_fp4_4(w0, 16u), vec4(qv[qi + 4u], qv[qi + 5u], qv[qi + 6u], qv[qi + 7u]))
+                         + dot(kv_fp4_4(w1, 0u), vec4(qv[qi + 8u], qv[qi + 9u], qv[qi + 10u], qv[qi + 11u]))
+                         + dot(kv_fp4_4(w1, 16u), vec4(qv[qi + 12u], qv[qi + 13u], qv[qi + 14u], qv[qi + 15u]));
+                s += kv_scale_fp4(kr, kb, p.hd, blk) * s4;
+            }
         } else {
             for (uint blk = 0u; blk < p.hd / 32u; blk++) {
                 float s8 = 0.0;

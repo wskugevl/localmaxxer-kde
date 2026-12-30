@@ -645,7 +645,7 @@ pub fn load(id: &str, threads: usize, context: usize, prefer: Option<&str>, turb
                     let retry = cut < 3 * step;
                     match GpuModel::load(Arc::clone(&model), i, context, budget, tdir.is_some()) {
                         Ok(mut g) => {
-                            ipc::log("info", format!("GPU: {:.2} GB in VRAM, {} expert cache slots, budget {:.2} GB, context {context}", g.g.vram_used as f64 / 1e9, g.cached_experts().1, budget as f64 / 1e9));
+                            ipc::log("info", format!("GPU: {:.2} GB in VRAM, {} expert cache slots, KV {}, budget {:.2} GB, context {context}", g.g.vram_used as f64 / 1e9, g.cached_experts().1, g.kv_name(), budget as f64 / 1e9));
                             if let Some(dir) = &tdir {
                                 match g.attach_drafter(dir) {
                                     Ok(()) => {

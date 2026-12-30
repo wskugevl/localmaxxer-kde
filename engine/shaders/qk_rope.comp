@@ -39,8 +39,10 @@ layout(push_constant) uniform P {
 
 shared float buf[512];
 shared float vbuf[512];
-shared float ks[16];
-shared float vsc[16];
+shared float ks[32];
+shared float vsc[32];
+shared uint ksc8[32];
+shared uint vsc8[32];
 shared float red[64];
 
 void main() {
@@ -136,36 +138,72 @@ void main() {
                 for (uint i = t; i < p.hd; i += 64) vbuf[i] *= vr;
             }
             barrier();
-            uint nb = p.hd / 32u;
-            if (t < nb) {
-                float a = 0.0;
-                float b = 0.0;
-                for (uint e = 0u; e < 32u; e++) {
-                    a = max(a, abs(buf[32u * t + e]));
-                    b = max(b, abs(vbuf[32u * t + e]));
+            if (p.kvq == 2u) {
+                uint nb = p.hd / 16u;
+                if (t < nb) {
+                    float a = 0.0;
+                    float b = 0.0;
+                    for (uint e = 0u; e < 16u; e++) {
+                        a = max(a, abs(buf[16u * t + e]));
+                        b = max(b, abs(vbuf[16u * t + e]));
+                    }
+                    uint ck = kv_ue5m3_enc(a / 6.0);
+                    uint cv = kv_ue5m3_enc(b / 6.0);
+                    ksc8[t] = ck;
+                    vsc8[t] = cv;
+                    ks[t] = kv_ue5m3_deq(ck);
+                    vsc[t] = kv_ue5m3_deq(cv);
                 }
-                ks[t] = a / 127.0;
-                vsc[t] = b / 127.0;
-            }
-            barrier();
-            for (uint i = t; i < p.hd / 4u; i += 64) {
-                uint blk = i >> 3;
-                float ik = ks[blk] > 0.0 ? 1.0 / ks[blk] : 0.0;
-                float iv = vsc[blk] > 0.0 ? 1.0 / vsc[blk] : 0.0;
-                uint wk = 0u;
-                uint wv = 0u;
-                for (uint e = 0u; e < 4u; e++) {
-                    int qk = clamp(int(round(buf[4u * i + e] * ik)), -127, 127);
-                    int qv = clamp(int(round(vbuf[4u * i + e] * iv)), -127, 127);
-                    wk |= (uint(qk) & 0xFFu) << (8u * e);
-                    wv |= (uint(qv) & 0xFFu) << (8u * e);
+                barrier();
+                for (uint i = t; i < p.hd / 8u; i += 64u) {
+                    uint blk = i >> 1u;
+                    float ik = ks[blk] > 0.0 ? 1.0 / ks[blk] : 0.0;
+                    float iv = vsc[blk] > 0.0 ? 1.0 / vsc[blk] : 0.0;
+                    uint wk = 0u;
+                    uint wv = 0u;
+                    for (uint e = 0u; e < 8u; e++) {
+                        wk |= kv_fp4_enc(buf[8u * i + e] * ik) << (4u * e);
+                        wv |= kv_fp4_enc(vbuf[8u * i + e] * iv) << (4u * e);
+                    }
+                    kr.v[dst + i] = wk;
+                    vr.v[dst + i] = wv;
                 }
-                kr.v[dst + i] = wk;
-                vr.v[dst + i] = wv;
-            }
-            for (uint i = t; i < p.hd / 64u; i += 64) {
-                kr.v[dst + p.hd / 4u + i] = packHalf2x16(vec2(ks[2u * i], ks[2u * i + 1u]));
-                vr.v[dst + p.hd / 4u + i] = packHalf2x16(vec2(vsc[2u * i], vsc[2u * i + 1u]));
+                for (uint i = t; i < p.hd / 64u; i += 64u) {
+                    kr.v[dst + p.hd / 8u + i] = ksc8[4u * i] | (ksc8[4u * i + 1u] << 8u) | (ksc8[4u * i + 2u] << 16u) | (ksc8[4u * i + 3u] << 24u);
+                    vr.v[dst + p.hd / 8u + i] = vsc8[4u * i] | (vsc8[4u * i + 1u] << 8u) | (vsc8[4u * i + 2u] << 16u) | (vsc8[4u * i + 3u] << 24u);
+                }
+            } else {
+                uint nb = p.hd / 32u;
+                if (t < nb) {
+                    float a = 0.0;
+                    float b = 0.0;
+                    for (uint e = 0u; e < 32u; e++) {
+                        a = max(a, abs(buf[32u * t + e]));
+                        b = max(b, abs(vbuf[32u * t + e]));
+                    }
+                    ks[t] = a / 127.0;
+                    vsc[t] = b / 127.0;
+                }
+                barrier();
+                for (uint i = t; i < p.hd / 4u; i += 64) {
+                    uint blk = i >> 3;
+                    float ik = ks[blk] > 0.0 ? 1.0 / ks[blk] : 0.0;
+                    float iv = vsc[blk] > 0.0 ? 1.0 / vsc[blk] : 0.0;
+                    uint wk = 0u;
+                    uint wv = 0u;
+                    for (uint e = 0u; e < 4u; e++) {
+                        int qk = clamp(int(round(buf[4u * i + e] * ik)), -127, 127);
+                        int qv = clamp(int(round(vbuf[4u * i + e] * iv)), -127, 127);
+                        wk |= (uint(qk) & 0xFFu) << (8u * e);
+                        wv |= (uint(qv) & 0xFFu) << (8u * e);
+                    }
+                    kr.v[dst + i] = wk;
+                    vr.v[dst + i] = wv;
+                }
+                for (uint i = t; i < p.hd / 64u; i += 64) {
+                    kr.v[dst + p.hd / 4u + i] = packHalf2x16(vec2(ks[2u * i], ks[2u * i + 1u]));
+                    vr.v[dst + p.hd / 4u + i] = packHalf2x16(vec2(vsc[2u * i], vsc[2u * i + 1u]));
+                }
             }
         }
     }

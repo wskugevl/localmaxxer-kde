@@ -938,7 +938,7 @@ fn generate_cli(path: &str, msg: &str, max_new: usize, effort: &str) -> Result<(
                 match gmodel::GpuModel::load(std::sync::Arc::clone(&model), i, ctx, budget, std::env::var("LMX_TURBO").is_ok()) {
                     Ok(mut g) => {
                         g.start_warm(std::env::var("LMX_WARMWAIT").is_ok());
-                        eprintln!("GPU: {} · {:.2} GB in VRAM ({} expert cache slots) uploaded in {:.1}s", g.g.name, g.g.vram_used as f64 / 1e9, g.cached_experts().1, t_up.elapsed().as_secs_f64());
+                        eprintln!("GPU: {} · {:.2} GB in VRAM ({} expert cache slots · KV {}) uploaded in {:.1}s", g.g.name, g.g.vram_used as f64 / 1e9, g.cached_experts().1, g.kv_name(), t_up.elapsed().as_secs_f64());
                         Some(g)
                     }
                     Err(e) => {

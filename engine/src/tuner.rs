@@ -142,6 +142,18 @@ pub fn plan_variant(m: &ModelSpec, v: &catalog::Variant, b: &Budget) -> Option<P
     estimate(m, v.expert_bpw, v.expert_bpw, v.body_bpw, v.download_gb, (v.id, v.label, v.note, 3), b)
 }
 
+fn eff_kv_scale(m: &ModelSpec) -> f64 {
+    if m.arch == crate::deepseek::ARCH { 1.0 } else { crate::gmodel::kv_budget_scale() }
+}
+
+fn eff_kv_gb_32k(m: &ModelSpec) -> f64 {
+    m.kv_gb_32k * eff_kv_scale(m)
+}
+
+fn eff_kv_kb_per_token(m: &ModelSpec) -> f64 {
+    m.kv_kb_per_token * eff_kv_scale(m)
+}
+
 fn estimate(m: &ModelSpec, hot_bpw: f64, cold_bpw: f64, body_bpw: f64, download_gb: f64, id: (&'static str, &'static str, &'static str, u8), b: &Budget) -> Option<Plan> {
     let bytes = |params: f64, bpw: f64| params * bpw / 8.0;
     let expert_params_each = m.expert_params / m.expert_count as f64;
@@ -184,7 +196,8 @@ fn estimate(m: &ModelSpec, hot_bpw: f64, cold_bpw: f64, body_bpw: f64, download_
         });
     }
 
-    let vram_for_model = b.usable_vram_gib - VRAM_RUNTIME_GIB - m.kv_gb_32k;
+    let kv_32k = eff_kv_gb_32k(m);
+    let vram_for_model = b.usable_vram_gib - VRAM_RUNTIME_GIB - kv_32k;
     let cache_gib = vram_for_model - body / GIB;
     if cache_gib < 0.0 {
         return None;
@@ -231,7 +244,7 @@ fn estimate(m: &ModelSpec, hot_bpw: f64, cold_bpw: f64, body_bpw: f64, download_
         residency,
         hit_rate: h_gpu,
         ram_needed_gib: ram_needed,
-        vram_needed_gib: VRAM_RUNTIME_GIB + m.kv_gb_32k + body / GIB + resident * hot_each / GIB,
+        vram_needed_gib: VRAM_RUNTIME_GIB + kv_32k + body / GIB + resident * hot_each / GIB,
         download_gb,
         tok_s_low: ceil * 0.75,
         tok_s_high: ceil,
@@ -244,7 +257,7 @@ pub fn context_max(m: &ModelSpec, p: Option<&Plan>, b: &Budget) -> u32 {
     if m.arch == crate::deepseek::ARCH {
         return crate::deepseek::most_context((b.usable_vram_gib * GIB) as u64) as u32;
     }
-    let per_token = m.kv_kb_per_token * 1024.0;
+    let per_token = eff_kv_kb_per_token(m) * 1024.0;
     let room = match p {
         Some(p) if !b.cpu_only => (b.usable_vram_gib - (p.vram_needed_gib - p.vram_cache_gib) - 1.0).max(0.0) * GIB,
         Some(_) => (b.ram_budget_gib - p.map(|p| p.ram_needed_gib).unwrap_or(0.0) - 1.0).max(0.0) * GIB,
@@ -399,7 +412,7 @@ pub fn recommend(hw: &HwReport, bench: Option<&BenchReport>) -> Json {
                 .set("fastest", Some(m.id) == fastest);
             j.push("context_max_model", m.max_context as u64);
             j.push("context_max", context_max(m, p.as_ref(), &b) as u64);
-            j.push("kv_kb_per_token", m.kv_kb_per_token);
+            j.push("kv_kb_per_token", eff_kv_kb_per_token(m));
             let vs: Vec<Json> = m
                 .variants
                 .iter()
