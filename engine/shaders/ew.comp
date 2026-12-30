@@ -39,6 +39,8 @@ void main() {
         p.y.v[i] = a;
     } else if (p.op == 8u) {
         p.y.v[i] = a + sigm(p.b.v[i / p.h]) * p.c.v[i];
+    } else if (p.op == 17u) {
+        p.y.v[i] = sigm(p.b.v[i / p.h]) * p.c.v[i];
     } else if (p.op == 9u) {
         p.y.v[i] = a + p.c.v[i];
     } else if (p.op == 10u) {

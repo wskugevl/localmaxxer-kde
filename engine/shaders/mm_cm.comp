@@ -6,8 +6,11 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #extension GL_EXT_control_flow_attributes : require
 #extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
 
 layout(local_size_x = 128) in;
+
+layout(constant_id = 0) const uint KIND_C = 255u;
 
 #include "tile.glsl"
 
@@ -24,6 +27,8 @@ layout(push_constant) uniform P {
     uint kind;
     uint accumulate;
     float alpha;
+    uint k_split;
+    uint part_stride;
 } p;
 
 const uint SA = 40u;
@@ -37,31 +42,30 @@ float16_t to_f16(float v) {
     return float16_t(clamp(v, -65504.0, 65504.0));
 }
 
-void dec32_mm_f16(U32 w, F32 sc, uint kind, uint cols, uint row, uint k0, uint dst) {
+void dec4_mm_f16(U32 w, F32 sc, uint kind, uint cols, uint row, uint k0, uint k, uint base_lane, uint dst) {
     if (kind == 0u) {
-        uint base = row * (cols >> 2) + (k0 >> 2);
-        float d = sc.v[row * (cols >> 5) + (k0 >> 5)];
-        [[unroll]] for (uint k = 0u; k < 8u; k++) {
-            uint q = w.v[base + k];
-            [[unroll]] for (uint e = 0u; e < 4u; e++) {
-                a_sh[dst + 4u * k + e] = to_f16(s8(q, e) * d);
-            }
+        uint q = w.v[row * (cols >> 2) + (k0 >> 2) + k];
+        float d = (k == 0u) ? sc.v[row * (cols >> 5) + (k0 >> 5)] : 0.0;
+        d = subgroupShuffle(d, base_lane);
+        [[unroll]] for (uint e = 0u; e < 4u; e++) {
+            a_sh[dst + e] = float16_t(s8(q, e) * d);
         }
         return;
     }
     if (kind == 1u) {
-        uint base = row * (cols >> 1) + (k0 >> 1);
-        [[unroll]] for (uint k = 0u; k < 16u; k++) {
-            uint v = w.v[base + k];
-            a_sh[dst + 2u * k] = to_f16(uintBitsToFloat(v << 16));
-            a_sh[dst + 2u * k + 1u] = to_f16(uintBitsToFloat(v & 0xFFFF0000u));
-        }
+        uint base = row * (cols >> 1) + (k0 >> 1) + 2u * k;
+        uint v0 = w.v[base];
+        uint v1 = w.v[base + 1u];
+        a_sh[dst] = to_f16(uintBitsToFloat(v0 << 16));
+        a_sh[dst + 1u] = to_f16(uintBitsToFloat(v0 & 0xFFFF0000u));
+        a_sh[dst + 2u] = to_f16(uintBitsToFloat(v1 << 16));
+        a_sh[dst + 3u] = to_f16(uintBitsToFloat(v1 & 0xFFFF0000u));
         return;
     }
     if (kind == 2u) {
-        uint base = row * cols + k0;
-        [[unroll]] for (uint k = 0u; k < 32u; k++) {
-            a_sh[dst + k] = to_f16(uintBitsToFloat(w.v[base + k]));
+        uint base = row * cols + k0 + 4u * k;
+        [[unroll]] for (uint e = 0u; e < 4u; e++) {
+            a_sh[dst + e] = to_f16(uintBitsToFloat(w.v[base + e]));
         }
         return;
     }
@@ -70,25 +74,29 @@ void dec32_mm_f16(U32 w, F32 sc, uint kind, uint cols, uint row, uint k0, uint d
         uint sb = j >> 3;
         uint s = j & 7u;
         uint base = row * ((cols >> 8) * 36u) + sb * 36u;
-        vec2 dm = unpackHalf2x16(w.v[base]);
-        uint scv;
-        uint mn;
-        if (s < 4u) {
-            scv = q4k_byte(w, base + 1u, s) & 63u;
-            mn = q4k_byte(w, base + 1u, s + 4u) & 63u;
-        } else {
-            scv = (q4k_byte(w, base + 1u, s + 4u) & 0xFu) | ((q4k_byte(w, base + 1u, s - 4u) >> 6u) << 4u);
-            mn = (q4k_byte(w, base + 1u, s + 4u) >> 4u) | ((q4k_byte(w, base + 1u, s) >> 6u) << 4u);
+        float d = 0.0;
+        float m = 0.0;
+        if (k == 0u) {
+            vec2 dm = unpackHalf2x16(w.v[base]);
+            uint scv;
+            uint mn;
+            if (s < 4u) {
+                scv = q4k_byte(w, base + 1u, s) & 63u;
+                mn = q4k_byte(w, base + 1u, s + 4u) & 63u;
+            } else {
+                scv = (q4k_byte(w, base + 1u, s + 4u) & 0xFu) | ((q4k_byte(w, base + 1u, s - 4u) >> 6u) << 4u);
+                mn = (q4k_byte(w, base + 1u, s + 4u) >> 4u) | ((q4k_byte(w, base + 1u, s) >> 6u) << 4u);
+            }
+            d = dm.x * float(scv);
+            m = dm.y * float(mn);
         }
-        float d = dm.x * float(scv);
-        float m = dm.y * float(mn);
+        d = subgroupShuffle(d, base_lane);
+        m = subgroupShuffle(m, base_lane);
         uint qb = base + 4u + 8u * (s >> 1);
         uint sh = 4u * (s & 1u);
-        [[unroll]] for (uint k = 0u; k < 8u; k++) {
-            uint q = w.v[qb + k] >> sh;
-            [[unroll]] for (uint e = 0u; e < 4u; e++) {
-                a_sh[dst + 4u * k + e] = to_f16(d * float((q >> (8u * e)) & 0xFu) - m);
-            }
+        uint q = w.v[qb + k] >> sh;
+        [[unroll]] for (uint e = 0u; e < 4u; e++) {
+            a_sh[dst + e] = float16_t(d * float((q >> (8u * e)) & 0xFu) - m);
         }
         return;
     }
@@ -97,27 +105,29 @@ void dec32_mm_f16(U32 w, F32 sc, uint kind, uint cols, uint row, uint k0, uint d
         uint sb = j >> 3;
         uint s = j & 7u;
         uint base = row * ((cols >> 8) * 44u) + sb * 44u;
-        vec2 dm = unpackHalf2x16(w.v[base]);
-        uint scv;
-        uint mn;
-        if (s < 4u) {
-            scv = q4k_byte(w, base + 1u, s) & 63u;
-            mn = q4k_byte(w, base + 1u, s + 4u) & 63u;
-        } else {
-            scv = (q4k_byte(w, base + 1u, s + 4u) & 0xFu) | ((q4k_byte(w, base + 1u, s - 4u) >> 6u) << 4u);
-            mn = (q4k_byte(w, base + 1u, s + 4u) >> 4u) | ((q4k_byte(w, base + 1u, s) >> 6u) << 4u);
+        float d = 0.0;
+        float m = 0.0;
+        if (k == 0u) {
+            vec2 dm = unpackHalf2x16(w.v[base]);
+            uint scv;
+            uint mn;
+            if (s < 4u) {
+                scv = q4k_byte(w, base + 1u, s) & 63u;
+                mn = q4k_byte(w, base + 1u, s + 4u) & 63u;
+            } else {
+                scv = (q4k_byte(w, base + 1u, s + 4u) & 0xFu) | ((q4k_byte(w, base + 1u, s - 4u) >> 6u) << 4u);
+                mn = (q4k_byte(w, base + 1u, s + 4u) >> 4u) | ((q4k_byte(w, base + 1u, s) >> 6u) << 4u);
+            }
+            d = dm.x * float(scv);
+            m = dm.y * float(mn);
         }
-        float d = dm.x * float(scv);
-        float m = dm.y * float(mn);
+        d = subgroupShuffle(d, base_lane);
+        m = subgroupShuffle(m, base_lane);
         uint qb = base + 12u + 8u * (s >> 1);
         uint sh = 4u * (s & 1u);
-        [[unroll]] for (uint k = 0u; k < 8u; k++) {
-            uint q = (w.v[qb + k] >> sh) & 0x0F0F0F0Fu;
-            uint hb = ((w.v[base + 4u + k] >> s) & 0x01010101u) << 4u;
-            q |= hb;
-            [[unroll]] for (uint e = 0u; e < 4u; e++) {
-                a_sh[dst + 4u * k + e] = to_f16(d * float((q >> (8u * e)) & 0xFFu) - m);
-            }
+        uint q = ((w.v[qb + k] >> sh) & 0x0F0F0F0Fu) | (((w.v[base + 4u + k] >> s) & 0x01010101u) << 4u);
+        [[unroll]] for (uint e = 0u; e < 4u; e++) {
+            a_sh[dst + e] = float16_t(d * float((q >> (8u * e)) & 0xFFu) - m);
         }
         return;
     }
@@ -132,24 +142,26 @@ void dec32_mm_f16(U32 w, F32 sc, uint kind, uint cols, uint row, uint k0, uint d
         uint qho = blk + 128u + 32u * hs;
         uint nsh = qd >= 2u ? 4u : 0u;
         uint hsh = 2u * qd;
-        uint sw = rw4(w, blk + 192u + 8u * hs + 2u * qd);
-        float d = half_at(w, blk + 208u);
-        float sc0 = d * float(int(sw << 24) >> 24);
-        float sc1 = d * float(int(sw << 16) >> 24);
-        [[unroll]] for (uint k = 0u; k < 8u; k++) {
-            uint q = ((rw4(w, qlo + 4u * k) >> nsh) & 0x0F0F0F0Fu) | (((rw4(w, qho + 4u * k) >> hsh) & 0x03030303u) << 4u);
-            float sk = k < 4u ? sc0 : sc1;
-            [[unroll]] for (uint e = 0u; e < 4u; e++) {
-                int qv = int((q >> (8u * e)) & 0x3Fu) - 32;
-                a_sh[dst + 4u * k + e] = to_f16(sk * float(qv));
-            }
+        float sc0 = 0.0;
+        float sc1 = 0.0;
+        if (k == 0u) {
+            uint sw = rw4(w, blk + 192u + 8u * hs + 2u * qd);
+            float d = half_at(w, blk + 208u);
+            sc0 = d * float(int(sw << 24) >> 24);
+            sc1 = d * float(int(sw << 16) >> 24);
+        }
+        float sk = (k < 4u) ? subgroupShuffle(sc0, base_lane) : subgroupShuffle(sc1, base_lane);
+        uint q = ((rw4(w, qlo + 4u * k) >> nsh) & 0x0F0F0F0Fu) | (((rw4(w, qho + 4u * k) >> hsh) & 0x03030303u) << 4u);
+        [[unroll]] for (uint e = 0u; e < 4u; e++) {
+            int qv = int((q >> (8u * e)) & 0x3Fu) - 32;
+            a_sh[dst + e] = float16_t(sk * float(qv));
         }
         return;
     }
-    float v[8];
-    [[unroll]] for (uint part = 0u; part < 4u; part++) {
-        dec8(w, sc, kind, cols, row, k0, part, v);
-        [[unroll]] for (uint e = 0u; e < 8u; e++) a_sh[dst + part * 8u + e] = to_f16(v[e]);
+    if ((k & 1u) == 0u) {
+        float v[8];
+        dec8(w, sc, kind, cols, row, k0, k >> 1, v);
+        [[unroll]] for (uint e = 0u; e < 8u; e++) a_sh[dst + e] = to_f16(v[e]);
     }
 }
 
@@ -159,10 +171,15 @@ void main() {
     uint lane = gl_SubgroupInvocationID;
     uint r0 = gl_WorkGroupID.x * 64u;
     uint t0 = gl_WorkGroupID.y * 64u;
+    uint sp = gl_WorkGroupID.z;
+    uint k_start = sp * p.k_split;
+    uint k_end = min(k_start + p.k_split, p.cols);
     uint sg_m = sg & 1u;
     uint sg_n = sg >> 1;
-    uint lr = tid >> 2;
-    uint part = tid & 3u;
+    uint kind = (KIND_C != 255u) ? KIND_C : p.kind;
+    uint lr = tid >> 3;
+    uint k = tid & 7u;
+    uint base_lane = lane & ~7u;
     bool has_n = (t0 + sg_n * 32u) < p.n_tok;
     bool has_n1 = (t0 + sg_n * 32u + 16u) < p.n_tok;
 
@@ -173,27 +190,28 @@ void main() {
         }
     }
 
-    for (uint k0 = 0u; k0 < p.cols; k0 += 32u) {
-        if (tid < 64u) {
-            uint wrow = r0 + tid;
-            uint dst = tid * SA;
+    for (uint k0 = k_start; k0 < k_end; k0 += 32u) {
+        [[unroll]] for (uint off = 0u; off < 64u; off += 16u) {
+            uint rloc = off + lr;
+            uint wrow = r0 + rloc;
+            uint dst = rloc * SA + k * 4u;
             if (wrow < p.rows) {
-                dec32_mm_f16(p.w, p.sc, p.kind, p.cols, wrow, k0, dst);
+                dec4_mm_f16(p.w, p.sc, kind, p.cols, wrow, k0, k, base_lane, dst);
             } else {
-                [[unroll]] for (uint e = 0u; e < 32u; e++) a_sh[dst + e] = float16_t(0.0);
+                [[unroll]] for (uint e = 0u; e < 4u; e++) a_sh[dst + e] = float16_t(0.0);
             }
         }
-        [[unroll]] for (uint off = 0u; off < 64u; off += 32u) {
-            uint lt = lr + off;
+        [[unroll]] for (uint off = 0u; off < 64u; off += 16u) {
+            uint lt = off + lr;
             uint tok = t0 + lt;
-            uint dst = lt * SB + part * 8u;
+            uint dst = lt * SB + k * 4u;
             if (tok < p.n_tok) {
-                uint xb = tok * p.x_stride + k0 + part * 8u;
-                [[unroll]] for (uint e = 0u; e < 8u; e++) {
+                uint xb = tok * p.x_stride + k0 + k * 4u;
+                [[unroll]] for (uint e = 0u; e < 4u; e++) {
                     b_sh[dst + e] = to_f16(p.x.v[xb + e]);
                 }
             } else {
-                [[unroll]] for (uint e = 0u; e < 8u; e++) b_sh[dst + e] = float16_t(0.0);
+                [[unroll]] for (uint e = 0u; e < 4u; e++) b_sh[dst + e] = float16_t(0.0);
             }
         }
         barrier();
@@ -222,6 +240,7 @@ void main() {
 
     if (!has_n) return;
     uint cbase = sg * 256u;
+    uint y_off = sp * p.part_stride;
     [[unroll]] for (uint j = 0u; j < 2u; j++) {
         if (j == 1u && !has_n1) break;
         [[unroll]] for (uint i = 0u; i < 2u; i++) {
@@ -237,7 +256,7 @@ void main() {
                 uint row = row_base + m;
                 uint tok = tok_base + n;
                 if (row < p.rows && tok < p.n_tok) {
-                    uint oidx = tok * p.y_stride + row;
+                    uint oidx = y_off + tok * p.y_stride + row;
                     float prev = p.accumulate != 0u ? p.y.v[oidx] : 0.0;
                     p.y.v[oidx] = prev + p.alpha * c_sh[cbase + idx];
                 }

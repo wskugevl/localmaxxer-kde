@@ -618,8 +618,98 @@ impl Model {
 
     pub fn route_biased(&self, l: usize, logits: &[f32], lam: f32, prot: usize, resident: impl Fn(usize) -> bool) -> (Vec<usize>, Vec<f32>) {
         let c = &self.cfg;
+        let k_used = c.n_used;
+        let rb = self.router_bias.get(l).and_then(|b| b.as_ref());
+        let bias = self.exp_bias.get(l).and_then(|b| b.as_ref());
+        let es = self.exp_scale.get(l).and_then(|v| v.as_ref());
+
+        // Fast zero-sort O(N) path for standard softmax routing (Qwen4) with any lam >= 0
+        if !c.sigmoid_gate && rb.is_none() && bias.is_none() && k_used <= 16 && !logits.is_empty() {
+            let keep = if lam > 0.0 { prot.min(k_used) } else { k_used };
+            let mut top_v = [f32::NEG_INFINITY; 16];
+            let mut top_i = [usize::MAX; 16];
+            let mut mx = f32::NEG_INFINITY;
+            let mut mn = f32::INFINITY;
+            for (i, &x) in logits.iter().enumerate() {
+                if x > mx {
+                    mx = x;
+                }
+                if x < mn {
+                    mn = x;
+                }
+                if keep > 0 {
+                    let last = keep - 1;
+                    let cmp_last = x.total_cmp(&top_v[last]);
+                    if cmp_last == std::cmp::Ordering::Greater || (cmp_last == std::cmp::Ordering::Equal && i < top_i[last]) {
+                        let mut p = last;
+                        while p > 0 {
+                            let cmp = x.total_cmp(&top_v[p - 1]);
+                            if cmp == std::cmp::Ordering::Greater || (cmp == std::cmp::Ordering::Equal && i < top_i[p - 1]) {
+                                top_v[p] = top_v[p - 1];
+                                top_i[p] = top_i[p - 1];
+                                p -= 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        top_v[p] = x;
+                        top_i[p] = i;
+                    }
+                }
+            }
+            if lam > 0.0 && keep < k_used {
+                let b = lam * (mx - mn);
+                let rem = k_used - keep;
+                let mut b_v = [f32::NEG_INFINITY; 16];
+                let mut b_orig = [0.0f32; 16];
+                let mut b_i = [usize::MAX; 16];
+                for (i, &x) in logits.iter().enumerate() {
+                    if top_i[..keep].contains(&i) {
+                        continue;
+                    }
+                    let sc = if b > 0.0 && resident(i) { x + b } else { x };
+                    let last = rem - 1;
+                    let cmp_last = sc.total_cmp(&b_v[last]);
+                    if cmp_last == std::cmp::Ordering::Greater || (cmp_last == std::cmp::Ordering::Equal && i < b_i[last]) {
+                        let mut p = last;
+                        while p > 0 {
+                            let cmp = sc.total_cmp(&b_v[p - 1]);
+                            if cmp == std::cmp::Ordering::Greater || (cmp == std::cmp::Ordering::Equal && i < b_i[p - 1]) {
+                                b_v[p] = b_v[p - 1];
+                                b_orig[p] = b_orig[p - 1];
+                                b_i[p] = b_i[p - 1];
+                                p -= 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        b_v[p] = sc;
+                        b_orig[p] = x;
+                        b_i[p] = i;
+                    }
+                }
+                for m in 0..rem {
+                    top_v[keep + m] = b_orig[m];
+                    top_i[keep + m] = b_i[m];
+                }
+            }
+            let idx: Vec<usize> = top_i[..k_used].to_vec();
+            let mut exps = [0.0f32; 16];
+            let mut sel = 0.0f32;
+            for m in 0..k_used {
+                let e = (top_v[m] - mx).exp();
+                exps[m] = e;
+                sel += e;
+            }
+            let norm = sel.max(1e-20);
+            let weights: Vec<f32> = (0..k_used)
+                .map(|m| exps[m] / norm * c.expert_scale * es.map(|s| s[idx[m]]).unwrap_or(1.0))
+                .collect();
+            return (idx, weights);
+        }
+
         let biased: Vec<f32>;
-        let logits = match self.router_bias.get(l).and_then(|b| b.as_ref()) {
+        let logits = match rb {
             Some(rb) => {
                 biased = logits.iter().zip(rb).map(|(a, b)| a + b).collect();
                 &biased[..]
@@ -632,7 +722,6 @@ impl Model {
             let mx = logits.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
             logits.iter().map(|x| (x - mx).exp()).collect()
         };
-        let bias = self.exp_bias.get(l).and_then(|b| b.as_ref());
         let score: Vec<f32> = match bias {
             Some(b) => p.iter().zip(b).map(|(a, b)| a + b).collect(),
             None if c.sigmoid_gate => p.clone(),
@@ -643,15 +732,14 @@ impl Model {
         let mut idx: Vec<usize> = (0..p.len()).collect();
         idx.sort_by(|a, b| score[*b].total_cmp(&score[*a]).then(a.cmp(b)));
         let b = lam * (mx - mn);
-        let keep = prot.min(c.n_used);
-        if b > 0.0 && keep < c.n_used {
+        let keep = prot.min(k_used);
+        if b > 0.0 && keep < k_used {
             let s = |e: usize| if resident(e) { score[e] + b } else { score[e] };
             idx[keep..].sort_by(|x, y| s(*y).total_cmp(&s(*x)).then(x.cmp(y)));
         }
-        idx.truncate(c.n_used);
+        idx.truncate(k_used);
         let sel: f32 = idx.iter().map(|&i| p[i]).sum();
         let norm = if c.norm_topk || !c.sigmoid_gate { sel.max(1e-20) } else { 1.0 };
-        let es = self.exp_scale.get(l).and_then(|v| v.as_ref());
         let weights = idx.iter().map(|&i| p[i] / norm * c.expert_scale * es.map(|s| s[i]).unwrap_or(1.0)).collect();
         (idx, weights)
     }

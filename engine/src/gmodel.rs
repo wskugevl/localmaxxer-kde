@@ -105,7 +105,6 @@ struct Host {
     e: usize,
     routed: usize,
     meta: usize,
-    meta_len: usize,
     pairs: usize,
     pw: usize,
     tp: usize,
@@ -601,7 +600,6 @@ impl GpuModel {
             e: NB * (dm.r + dm.rd),
             routed: NB * (dm.r + dm.rd + dm.pe),
             meta: NB * (dm.r + dm.rd + dm.pe + dm.h),
-            meta_len,
             pairs,
             pw,
             tp,
@@ -784,7 +782,8 @@ impl GpuModel {
         }
         let n = slots.len();
         let stream_slot = layer_size.iter().copied().max().unwrap_or(0) as usize;
-        let stream_n = std::env::var("LMX_STREAM").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(48);
+        let default_stream_n = if stream_slot > 0 { ((192 << 20) / stream_slot).clamp(48, c.n_expert).min(160) } else { 48 };
+        let stream_n = std::env::var("LMX_STREAM").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(default_stream_n);
         let stream_cap = stream_slot * stream_n;
         let stream = if gpu_exp && stream_cap > 0 { Some(g.host_buffer(stream_cap as u64)?) } else { None };
         let mut gm = GpuModel {
@@ -2344,7 +2343,9 @@ impl GpuModel {
 
                 self.g.fill_u32(yb, nb, 0);
                 self.g.barrier();
-                self.g.dispatch2("mm_cm", &p, rows.div_ceil(64) as u32, n.div_ceil(64) as u32);
+                let mut w_sub = w;
+                w_sub.rows = rows;
+                gpu::mm(&mut self.g, &w_sub, xa, ya, n, w.cols);
                 self.g.barrier();
                 self.g.copy(yb, 0, rb, 0, nb);
                 self.g.submit_wait()?;
@@ -3259,6 +3260,14 @@ impl GpuModel {
         Ok(moves.len())
     }
 
+    fn moe_batch_hout(&mut self, l: usize, n: usize) -> Result<(), String> {
+        let dm = self.dm;
+        let hout_ptr = self.hout.2 as *const f32;
+        let mv = unsafe { std::slice::from_raw_parts(hout_ptr, n * dm.h) };
+        let lv = unsafe { std::slice::from_raw_parts(hout_ptr.add(NB * dm.h), n * dm.ne) };
+        self.moe_batch(l, n, mv, lv)
+    }
+
     fn moe_batch(&mut self, l: usize, n: usize, mv: &[f32], lv: &[f32]) -> Result<(), String> {
         if self.dense[l] {
             self.dense_out(n);
@@ -3267,9 +3276,13 @@ impl GpuModel {
         let dm = self.dm;
         let ho = self.ho;
         let cpu = Arc::clone(&self.cpu);
+        let mut res = vec![false; dm.ne];
+        for (e, slot) in res.iter_mut().enumerate() {
+            *slot = self.slot_of.contains_key(&(l * dm.ne + e));
+        }
         let mut by_e: Vec<Vec<(usize, f32)>> = vec![Vec::new(); dm.ne];
         for t in 0..n {
-            let (idx, wts) = cpu.route_biased(l, &lv[t * dm.ne..(t + 1) * dm.ne], self.lam, self.prot, |e| self.slot_of.contains_key(&(l * dm.ne + e)));
+            let (idx, wts) = cpu.route_biased(l, &lv[t * dm.ne..(t + 1) * dm.ne], self.lam, self.prot, |e| res[e]);
             for (k, &e) in idx.iter().enumerate() {
                 by_e[e].push((t, wts[k]));
                 self.counts[l * dm.ne + e] += 1.0;
@@ -3286,9 +3299,11 @@ impl GpuModel {
         let kgu = pack_gu(kg, ku);
         let mut streamed: HashMap<usize, u64> = HashMap::new();
         if let Some((saddr, _, sptr)) = self.stream {
+            static STREAM_MIN: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+            let smin = *STREAM_MIN.get_or_init(|| std::env::var("LMX_STREAM_MIN").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(2));
             let slot_bytes = self.exp_sizes[l].iter().sum::<usize>().next_multiple_of(256);
             let room = if slot_bytes > 0 { self.stream_cap / slot_bytes } else { 0 };
-            let mut heavy: Vec<(usize, usize)> = by_e.iter().enumerate().filter(|(e, list)| list.len() >= 3 && !self.slot_of.contains_key(&(l * dm.ne + *e))).map(|(e, list)| (list.len(), e)).collect();
+            let mut heavy: Vec<(usize, usize)> = by_e.iter().enumerate().filter(|(e, list)| list.len() >= smin && !self.slot_of.contains_key(&(l * dm.ne + *e))).map(|(e, list)| (list.len(), e)).collect();
             heavy.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
             heavy.truncate(room);
             if !heavy.is_empty() {
@@ -3361,12 +3376,14 @@ impl GpuModel {
         let hb = self.hin.1;
         if items > 0 {
             static PREFILL_OLD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            static MOE_SMALL: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
             let old_pre = *PREFILL_OLD.get_or_init(|| std::env::var("LMX_PREFILL_OLD").is_ok());
+            let small_cap = *MOE_SMALL.get_or_init(|| std::env::var("LMX_MOE_SMALL").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(8).min(8));
             let (n_small, n_large) = if n > 8 && !old_pre {
                 let mut ts: Vec<u32> = Vec::with_capacity(tab.len());
                 let mut tl: Vec<u32> = Vec::with_capacity(tab.len());
                 for entry in tab.chunks_exact(8) {
-                    if (entry[7] & 0xFFFF) <= 8 {
+                    if (entry[7] & 0xFFFF) <= small_cap {
                         ts.extend_from_slice(entry);
                     } else {
                         tl.extend_from_slice(entry);
@@ -3386,7 +3403,9 @@ impl GpuModel {
             self.put_host_u32(ho.meta + ho.pairs, &pairs);
             self.put_host(ho.meta + ho.pw, &pw);
             self.put_host_u32(ho.meta + ho.tp, &tp);
-            self.g.copy(hb, (ho.meta * 4) as u64, meta.b, 0, (ho.meta_len * 4) as u64);
+            self.g.copy(hb, (ho.meta * 4) as u64, meta.b, 0, (tab.len() * 4) as u64);
+            let tail_words = (ho.tp - ho.pairs) + tp.len();
+            self.g.copy(hb, ((ho.meta + ho.pairs) * 4) as u64, meta.b, (ho.pairs * 4) as u64, (tail_words * 4) as u64);
             self.g.barrier();
             let int8 = self.g.dot8 && std::env::var("LMX_DOT8").is_ok() && n > 8 && kg == 3 && ku == 3 && kd == 3 && dm.h % 256 == 0 && dm.ff % 256 == 0 && self.act_mode() != 1;
             if int8 {
@@ -3431,6 +3450,7 @@ impl GpuModel {
                     }
                 } else {
                     let use_cm = self.g.coop_f16 && !old_pre;
+                    let cm_spec = use_cm && n_large > 0 && self.g.ensure_moe_cm(kg, ku, kd);
                     if n_small > 0 {
                         let p = Push::new().addr(meta.a).addr(m.a).addr(meta.at(ho.pairs)).addr(bh.a).u32(dm.h as u32).u32(dm.ff as u32).addr(self.grid).u32(kgu).addr(self.ebias).u32(self.act_mode()).u32((l * dm.ne) as u32);
                         if nq {
@@ -3443,7 +3463,11 @@ impl GpuModel {
                     }
                     if n_large > 0 {
                         let p = Push::new().addr(meta.at(n_small * 8)).addr(m.a).addr(meta.at(ho.pairs)).addr(bh.a).u32(dm.h as u32).u32(dm.ff as u32).addr(self.grid).u32(kgu).addr(self.ebias).u32(self.act_mode()).u32((l * dm.ne) as u32);
-                        self.g.dispatch2(if use_cm { "moe_gux_cm" } else { "moe_gu" }, &p, groups(dm.ff, 64), n_large as u32);
+                        if cm_spec {
+                            self.g.form("moe_gux_cm", kg as usize, ku, &p, groups(dm.ff, 64), n_large as u32);
+                        } else {
+                            self.g.dispatch2(if use_cm { "moe_gux_cm" } else { "moe_gu" }, &p, groups(dm.ff, 64), n_large as u32);
+                        }
                     }
                     self.g.barrier();
                     if n_small > 0 {
@@ -3458,7 +3482,11 @@ impl GpuModel {
                     }
                     if n_large > 0 {
                         let p = Push::new().addr(meta.at(n_small * 8)).addr(bh.a).addr(yexp.a).addr(meta.at(ho.pw)).u32(dm.ff as u32).u32(dm.h as u32).addr(self.grid).u32(kd).addr(self.ebias).u32(self.act_mode()).u32((l * dm.ne) as u32);
-                        self.g.dispatch2(if use_cm { "moe_dnx_cm" } else { "moe_down" }, &p, groups(dm.h, 64), n_large as u32);
+                        if cm_spec {
+                            self.g.form("moe_dnx_cm", kd as usize, 0, &p, groups(dm.h, 64), n_large as u32);
+                        } else {
+                            self.g.dispatch2(if use_cm { "moe_dnx_cm" } else { "moe_down" }, &p, groups(dm.h, 64), n_large as u32);
+                        }
                     }
                 }
                 if !self.pipe {
@@ -3466,16 +3494,23 @@ impl GpuModel {
                 }
             }
         }
-        let t1 = Instant::now();
-        let routed = cpu.experts_batch(l, mv, n, &miss);
-        let dt = t1.elapsed().as_secs_f64();
-        self.t_experts += dt;
-        self.mark_cold(dt, miss.len());
-        self.put_host(ho.routed, &routed);
         let (rt, sg, sh, y) = (self.s("routed"), self.s("sg"), self.s("sh"), self.s("y"));
-        self.g.copy(hb, (ho.routed * 4) as u64, rt.b, 0, (n * dm.h * 4) as u64);
-        self.g.barrier();
-        self.ew(rt.a, sg.a, sh.a, y.a, n * dm.h, 8, dm.h, 1.0);
+        if miss.is_empty() {
+            if items > 0 {
+                self.g.barrier();
+            }
+            self.ew(rt.a, sg.a, sh.a, y.a, n * dm.h, 17, dm.h, 1.0);
+        } else {
+            let t1 = Instant::now();
+            let routed = cpu.experts_batch(l, mv, n, &miss);
+            let dt = t1.elapsed().as_secs_f64();
+            self.t_experts += dt;
+            self.mark_cold(dt, miss.len());
+            self.put_host(ho.routed, &routed);
+            self.g.copy(hb, (ho.routed * 4) as u64, rt.b, 0, (n * dm.h * 4) as u64);
+            self.g.barrier();
+            self.ew(rt.a, sg.a, sh.a, y.a, n * dm.h, 8, dm.h, 1.0);
+        }
         if items > 0 {
             let p = Push::new().addr(yexp.a).addr(meta.at(ho.tp)).addr(y.a).u32(dm.h as u32).u32(dm.nu as u32).u32(n as u32);
             self.g.dispatch("moe_combine", &p, groups(n * dm.h, 256));
@@ -3883,42 +3918,61 @@ impl GpuModel {
         };
         self.swap_bank();
         bank_swapped = !bank_swapped;
+        let prof_pipe = std::env::var("LMX_PIPE_PROF").is_ok();
+        let (mut tp_wait, mut tp_moe, mut tp_rec, mut tp_sub) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
         let result = (|| -> Result<(), String> {
             for l in 0..nl {
                 let t0 = Instant::now();
                 self.g.wait_slot(sa)?;
-                self.t_gpu += t0.elapsed().as_secs_f64();
-                let (mv, lv) = self.read_hout(na);
+                let dw = t0.elapsed().as_secs_f64();
+                self.t_gpu += dw;
+                tp_wait += dw;
+                let tm = Instant::now();
                 self.g.barrier();
-                self.moe_batch(l, na, &mv, &lv)?;
+                self.moe_batch_hout(l, na)?;
+                tp_moe += tm.elapsed().as_secs_f64();
+                let tr = Instant::now();
                 self.ffn_back(l, al_a, na);
                 if l + 1 < nl {
                     self.tap_row = 0;
                     al_a = self.layer_pre(l + 1, pos0, na, false);
                     self.layer_readout(na);
                 }
+                tp_rec += tr.elapsed().as_secs_f64();
+                let ts = Instant::now();
                 sa = self.g.submit_flip()?;
+                tp_sub += ts.elapsed().as_secs_f64();
                 self.swap_bank();
                 bank_swapped = !bank_swapped;
                 let t0 = Instant::now();
                 self.g.wait_slot(sb)?;
-                self.t_gpu += t0.elapsed().as_secs_f64();
+                let dw = t0.elapsed().as_secs_f64();
+                self.t_gpu += dw;
+                tp_wait += dw;
                 let nb = tb.len();
-                let (mv, lv) = self.read_hout(nb);
+                let tm = Instant::now();
                 self.g.barrier();
-                self.moe_batch(l, nb, &mv, &lv)?;
+                self.moe_batch_hout(l, nb)?;
+                tp_moe += tm.elapsed().as_secs_f64();
+                let tr = Instant::now();
                 self.ffn_back(l, al_b, nb);
                 if l + 1 < nl {
                     self.tap_row = na;
                     al_b = self.layer_pre(l + 1, pos0 + na, nb, false);
                     self.layer_readout(nb);
                 }
+                tp_rec += tr.elapsed().as_secs_f64();
+                let ts = Instant::now();
                 sb = self.g.submit_flip()?;
+                tp_sub += ts.elapsed().as_secs_f64();
                 self.swap_bank();
                 bank_swapped = !bank_swapped;
             }
             Ok(())
         })();
+        if prof_pipe {
+            eprintln!("[pipe_prof n={n}] wait={:.1}ms moe_batch={:.1}ms rec_pre={:.1}ms submit={:.1}ms", tp_wait * 1e3, tp_moe * 1e3, tp_rec * 1e3, tp_sub * 1e3);
+        }
         if bank_swapped {
             self.swap_bank();
         }
@@ -4032,8 +4086,12 @@ impl GpuModel {
                 break;
             }
             self.t_gpu += t0.elapsed().as_secs_f64();
-            let (mv, lv) = self.read_hout(n);
-            let moe_res = if n == 1 { self.moe_single(l, &mv, &lv) } else { self.moe_batch(l, n, &mv, &lv) };
+            let moe_res = if n == 1 {
+                let (mv, lv) = self.read_hout(n);
+                self.moe_single(l, &mv, &lv)
+            } else {
+                self.moe_batch_hout(l, n)
+            };
             if let Err(e) = moe_res {
                 step_err = Some(e);
                 break;

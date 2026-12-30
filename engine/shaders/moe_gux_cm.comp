@@ -10,6 +10,9 @@
 
 layout(local_size_x = 128) in;
 
+layout(constant_id = 0) const uint KG_C = 0u;
+layout(constant_id = 1) const uint KU_C = 0u;
+
 #include "tile.glsl"
 #include "xdec.glsl"
 
@@ -59,8 +62,8 @@ void main() {
     uint lane = gl_SubgroupInvocationID;
     uint sg_m = sg & 1u;
     uint sg_n = sg >> 1;
-    uint lr = tid >> 2;
-    uint part = tid & 3u;
+    uint lr = tid >> 3;
+    uint tk = tid & 7u;
     bool has_n = (sg_n * 32u) < pc;
     bool has_n1 = (sg_n * 32u + 16u) < pc;
 
@@ -73,9 +76,8 @@ void main() {
         }
     }
 
-    uint kg = p.kind & 0xFFFFu;
-    uint ku = (p.kind >> 16) != 0u ? (p.kind >> 16) : kg;
-    float wv[32];
+    uint kg = (KG_C != 0u) ? KG_C : (p.kind & 0xFFFFu);
+    uint ku = (KU_C != 0u) ? KU_C : ((p.kind >> 16) != 0u ? (p.kind >> 16) : kg);
     for (uint k0 = 0u; k0 < p.cols; k0 += 32u) {
         uint j_sub = k0 >> 5;
         uint row_loc = tid & 63u;
@@ -83,27 +85,25 @@ void main() {
         uint dst_a = row_loc * SA;
         if (tid < 64u) {
             if (wrow < p.rows) {
-                xdec32(kg, gw, p.grid, wrow, p.cols, j_sub, wv);
-                [[unroll]] for (uint e = 0u; e < 32u; e++) ag_sh[dst_a + e] = to_f16(wv[e]);
+                XDEC32_SH(ag_sh, kg, gw, p.grid, wrow, p.cols, j_sub, dst_a);
             } else {
                 [[unroll]] for (uint e = 0u; e < 32u; e++) ag_sh[dst_a + e] = float16_t(0.0);
             }
         } else {
             if (wrow < p.rows) {
-                xdec32(ku, uw, p.grid, wrow, p.cols, j_sub, wv);
-                [[unroll]] for (uint e = 0u; e < 32u; e++) au_sh[dst_a + e] = to_f16(wv[e]);
+                XDEC32_SH(au_sh, ku, uw, p.grid, wrow, p.cols, j_sub, dst_a);
             } else {
                 [[unroll]] for (uint e = 0u; e < 32u; e++) au_sh[dst_a + e] = float16_t(0.0);
             }
         }
-        [[unroll]] for (uint off = 0u; off < 64u; off += 32u) {
+        [[unroll]] for (uint off = 0u; off < 64u; off += 16u) {
             uint lt = lr + off;
-            uint dst_b = lt * SB + part * 8u;
+            uint dst_b = lt * SB + tk * 4u;
             if (lt < pc) {
-                uint xb = xrow_s[lt] * p.cols + k0 + part * 8u;
-                [[unroll]] for (uint e = 0u; e < 8u; e++) b_sh[dst_b + e] = to_f16(p.x.v[xb + e]);
+                uint xb = xrow_s[lt] * p.cols + k0 + tk * 4u;
+                [[unroll]] for (uint e = 0u; e < 4u; e++) b_sh[dst_b + e] = to_f16(p.x.v[xb + e]);
             } else {
-                [[unroll]] for (uint e = 0u; e < 8u; e++) b_sh[dst_b + e] = float16_t(0.0);
+                [[unroll]] for (uint e = 0u; e < 4u; e++) b_sh[dst_b + e] = float16_t(0.0);
             }
         }
         barrier();

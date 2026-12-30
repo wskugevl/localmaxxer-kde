@@ -68,6 +68,7 @@ pub struct Gpu {
     pub coop_f16: bool,
     prof: Option<Prof>,
     pub mm_part: u64,
+    mm_part_busy: bool,
     pub mvi_q: u64,
     pub mvi_d: u64,
     pub mvi_s: u64,
@@ -344,7 +345,7 @@ impl Gpu {
             "{}:{:#x}:{:#x}:{}:{}:{}:{}:{}:{}",
             name, props.vendor_id, props.device_id, props.driver_version, props.api_version, dot8 as u8, coop_f16 as u8, relay_mode, wave
         );
-        let mut g = Gpu { dev, queue, pool, cmd, fence, alt, slot: 0, mem, layout, pcache, pcache_init_len, pipes: HashMap::new(), forms: HashMap::new(), lazy_spv: HashMap::new(), staging: None, owned: Vec::new(), arena: Vec::new(), name, cache_key, vram_used: 0, chunk: ARENA_CHUNK, held: None, recording: false, pending: false, stage_used: 0, t_submit: 0.0, t_fence: 0.0, sync_all: std::env::var("LMX_SYNC").is_ok(), coherent_amd, dot8, coop_f16, prof: None, mm_part: 0, mvi_q: 0, mvi_d: 0, mvi_s: 0, mvi_next: 0, mvi_cache: None, tag: None, wave, porter, relay, share, _vkc: vkc };
+        let mut g = Gpu { dev, queue, pool, cmd, fence, alt, slot: 0, mem, layout, pcache, pcache_init_len, pipes: HashMap::new(), forms: HashMap::new(), lazy_spv: HashMap::new(), staging: None, owned: Vec::new(), arena: Vec::new(), name, cache_key, vram_used: 0, chunk: ARENA_CHUNK, held: None, recording: false, pending: false, stage_used: 0, t_submit: 0.0, t_fence: 0.0, sync_all: std::env::var("LMX_SYNC").is_ok(), coherent_amd, dot8, coop_f16, prof: None, mm_part: 0, mm_part_busy: false, mvi_q: 0, mvi_d: 0, mvi_s: 0, mvi_next: 0, mvi_cache: None, tag: None, wave, porter, relay, share, _vkc: vkc };
         g.staging = Some(g.alloc_raw(STAGING, Mem::Upload)?);
         g.mm_part = g.buffer(MM_PART)?.0;
         if std::env::var("LMX_PROF").is_ok() && fams[qfam as usize].timestamp_valid_bits > 0 {
@@ -558,6 +559,49 @@ impl Gpu {
             match self.pipeline("moen_dnx_q", MOEN_DNX_Q, &[(0, kd)], 0) {
                 Ok(p) => {
                     self.forms.insert(ndn_key, p);
+                }
+                Err(_) => return false,
+            }
+        }
+        true
+    }
+
+    pub fn ensure_mm_cm(&mut self, kid: u32) -> bool {
+        if !self.coop_f16 || !matches!(kid, 0 | 1 | 2 | 3 | 10 | 11) {
+            return false;
+        }
+        let key = ("mm_cm", kid, 0);
+        if self.forms.contains_key(&key) {
+            return true;
+        }
+        match self.pipeline("mm_cm", MM_CM, &[(0, kid)], 32) {
+            Ok(p) => {
+                self.forms.insert(key, p);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    pub fn ensure_moe_cm(&mut self, kg: u32, ku: u32, kd: u32) -> bool {
+        let ok_kind = |k: u32| (3..=9).contains(&k);
+        if !self.coop_f16 || !ok_kind(kg) || !ok_kind(ku) || !ok_kind(kd) {
+            return false;
+        }
+        let gu_key = ("moe_gux_cm", kg, ku);
+        if !self.forms.contains_key(&gu_key) {
+            match self.pipeline("moe_gux_cm", MOE_GUX_CM, &[(0, kg), (1, ku)], 32) {
+                Ok(p) => {
+                    self.forms.insert(gu_key, p);
+                }
+                Err(_) => return false,
+            }
+        }
+        let dn_key = ("moe_dnx_cm", kd, 0);
+        if !self.forms.contains_key(&dn_key) {
+            match self.pipeline("moe_dnx_cm", MOE_DNX_CM, &[(0, kd)], 32) {
+                Ok(p) => {
+                    self.forms.insert(dn_key, p);
                 }
                 Err(_) => return false,
             }
@@ -1049,23 +1093,46 @@ impl Gpu {
         self.run(name, p, push, gx, gy);
     }
 
+    pub fn dispatch3(&mut self, pipe: &str, push: &Push, gx: u32, gy: u32, gz: u32) {
+        if gx == 0 || gy == 0 || gz == 0 {
+            return;
+        }
+        if !self.pipes.contains_key(pipe) {
+            if let Some((k, spv)) = self.lazy_spv.remove_entry(pipe) {
+                let p = self.pipeline(k, spv, &[], 0).unwrap_or_else(|e| panic!("lazy pipeline {k}: {e}"));
+                self.pipes.insert(k, p);
+            }
+        }
+        self.begin();
+        let (name, p) = self.pipes.get_key_value(pipe).map(|(k, p)| (*k, *p)).unwrap_or_else(|| panic!("no pipeline {pipe}"));
+        self.run3(name, p, push, gx, gy, gz);
+    }
+
     pub fn form(&mut self, pipe: &'static str, a: usize, b: u32, push: &Push, gx: u32, gy: u32) {
-        if gx == 0 || gy == 0 {
+        self.form3(pipe, a, b, push, gx, gy, 1);
+    }
+
+    pub fn form3(&mut self, pipe: &'static str, a: usize, b: u32, push: &Push, gx: u32, gy: u32, gz: u32) {
+        if gx == 0 || gy == 0 || gz == 0 {
             return;
         }
         self.begin();
         let p = *self.forms.get(&(pipe, a as u32, b)).unwrap_or_else(|| panic!("no pipeline {pipe} {a} {b}"));
-        self.run(pipe, p, push, gx, gy);
+        self.run3(pipe, p, push, gx, gy, gz);
     }
 
     fn run(&mut self, name: &'static str, p: vk::Pipeline, push: &Push, gx: u32, gy: u32) {
+        self.run3(name, p, push, gx, gy, 1);
+    }
+
+    fn run3(&mut self, name: &'static str, p: vk::Pipeline, push: &Push, gx: u32, gy: u32, gz: u32) {
         if !name.starts_with("mvi") {
             self.mvi_cache = None;
         }
         unsafe {
             self.dev.cmd_bind_pipeline(self.cmd, vk::PipelineBindPoint::COMPUTE, p);
             self.dev.cmd_push_constants(self.cmd, self.layout, vk::ShaderStageFlags::COMPUTE, 0, push.bytes());
-            self.dev.cmd_dispatch(self.cmd, gx, gy, 1);
+            self.dev.cmd_dispatch(self.cmd, gx, gy, gz);
         }
         if self.prof.is_some() {
             let name = self.tag.take().unwrap_or(name);
@@ -1190,6 +1257,7 @@ impl Gpu {
     pub fn barrier(&mut self) {
         self.begin();
         self.mvi_cache = None;
+        self.mm_part_busy = false;
         let mb = [vk::MemoryBarrier::default()
             .src_access_mask(vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE)
             .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_READ)];
@@ -1812,7 +1880,7 @@ pub fn mm_tiled(g: &mut Gpu, w: &GpuWeight, x: u64, y: u64, n: usize, x_stride: 
     let mut y0 = 0usize;
     while y0 < gy {
         let cnt = (gy - y0).min(65535);
-        let p = Push::new()
+        let mut p = Push::new()
             .addr(w.qs)
             .addr(w.sc)
             .addr(x + (y0 * 64 * x_stride * 4) as u64)
@@ -1825,7 +1893,12 @@ pub fn mm_tiled(g: &mut Gpu, w: &GpuWeight, x: u64, y: u64, n: usize, x_stride: 
             .u32(kind_id(w.kind))
             .u32(accumulate as u32)
             .f32(1.0);
-        g.dispatch2(pipe, if y0 == 0 && cnt == gy { &push } else { &p }, gx as u32, cnt as u32);
+        if pipe == "mm_cm" {
+            p = p.u32(w.cols as u32).u32(0);
+            g.dispatch3(pipe, &p, gx as u32, cnt as u32, 1);
+        } else {
+            g.dispatch2(pipe, if y0 == 0 && cnt == gy { &push } else { &p }, gx as u32, cnt as u32);
+        }
         y0 += cnt;
     }
 }
@@ -1871,12 +1944,16 @@ pub fn mm(g: &mut Gpu, w: &GpuWeight, x: u64, y: u64, n: usize, x_stride: usize)
             .u32(kid)
             .u32(split_cols.max(512) as u32)
             .u32((8 * w.rows) as u32);
+        if splits > 1 && g.mm_part_busy {
+            g.barrier();
+        }
         g.tag_shape(pipe, w.rows, w.cols);
         g.dispatch2(pipe, &push, wg_rows as u32, splits as u32);
         if splits > 1 {
             g.barrier();
             let p = Push::new().addr(g.mm_part).addr(y).u32((n * w.rows) as u32).u32(splits as u32).u32((8 * w.rows) as u32);
             g.dispatch("mred", &p, (n * w.rows).div_ceil(256) as u32);
+            g.mm_part_busy = true;
         }
         return;
     }
@@ -1932,6 +2009,53 @@ pub fn mm(g: &mut Gpu, w: &GpuWeight, x: u64, y: u64, n: usize, x_stride: usize)
         .u32(kind_id(w.kind))
         .u32(0)
         .f32(1.0);
-    let pipe = if g.coop_f16 && w.kind != "mv_q4r" && w.cols % 32 == 0 && !prefill_old() { "mm_cm" } else { "mm" };
-    g.dispatch2(pipe, &push, w.rows.div_ceil(64) as u32, n.div_ceil(64) as u32);
+    let use_cm = g.coop_f16 && w.kind != "mv_q4r" && w.cols % 32 == 0 && !prefill_old();
+    let gx_row = w.rows.div_ceil(64);
+    let gy_tok = n.div_ceil(64);
+    if use_cm {
+        static NO_SPLIT_CM: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let base_wg = gx_row * gy_tok;
+        let max_splits_mem = ((MM_PART as usize / 4) / (n * w.rows).max(1)).max(1);
+        let max_splits_k = (w.cols / 256).max(1);
+        let raw_splits = if base_wg < 160 && w.cols >= 512 && !*NO_SPLIT_CM.get_or_init(|| std::env::var("LMX_NO_SPLIT_CM").is_ok()) {
+            160usize.div_ceil(base_wg).min(max_splits_mem).min(max_splits_k).min(16)
+        } else {
+            1
+        };
+        let k_split = if raw_splits > 1 { w.cols.div_ceil(raw_splits).next_multiple_of(32) } else { w.cols };
+        let splits = if raw_splits > 1 { w.cols.div_ceil(k_split) } else { 1 };
+        let part_stride = if splits > 1 { n * w.rows } else { 0 };
+        let p_cm = Push::new()
+            .addr(w.qs)
+            .addr(w.sc)
+            .addr(x)
+            .addr(if splits > 1 { g.mm_part } else { y })
+            .u32(w.cols as u32)
+            .u32(w.rows as u32)
+            .u32(n as u32)
+            .u32(x_stride as u32)
+            .u32(w.rows as u32)
+            .u32(kid)
+            .u32(0)
+            .f32(1.0)
+            .u32(k_split as u32)
+            .u32(part_stride as u32);
+        if splits > 1 && g.mm_part_busy {
+            g.barrier();
+        }
+        g.tag_shape("mm_cm", w.rows, w.cols);
+        if g.ensure_mm_cm(kid) {
+            g.form3("mm_cm", kid as usize, 0, &p_cm, gx_row as u32, gy_tok as u32, splits as u32);
+        } else {
+            g.dispatch3("mm_cm", &p_cm, gx_row as u32, gy_tok as u32, splits as u32);
+        }
+        if splits > 1 {
+            g.barrier();
+            let pr = Push::new().addr(g.mm_part).addr(y).u32((n * w.rows) as u32).u32(splits as u32).u32(part_stride as u32);
+            g.dispatch("mred", &pr, (n * w.rows).div_ceil(256) as u32);
+            g.mm_part_busy = true;
+        }
+    } else {
+        g.dispatch2("mm", &push, gx_row as u32, gy_tok as u32);
+    }
 }

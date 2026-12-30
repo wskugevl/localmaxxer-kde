@@ -10,6 +10,8 @@
 
 layout(local_size_x = 128) in;
 
+layout(constant_id = 0) const uint KD_C = 0u;
+
 #include "tile.glsl"
 #include "xdec.glsl"
 
@@ -53,8 +55,7 @@ void main() {
     uint lane = gl_SubgroupInvocationID;
     uint sg_m = sg & 1u;
     uint sg_n = sg >> 1;
-    uint lr = tid >> 2;
-    uint part = tid & 3u;
+    uint kind = (KD_C != 0u) ? KD_C : p.kind;
     bool has_n = (sg_n * 32u) < pc;
     bool has_n1 = (sg_n * 32u + 16u) < pc;
 
@@ -65,26 +66,28 @@ void main() {
         }
     }
 
-    float wv[32];
+    uint b_tid = tid - 64u;
+    uint b_lr = b_tid >> 3;
+    uint b_tk = b_tid & 7u;
     for (uint k0 = 0u; k0 < p.cols; k0 += 32u) {
         if (tid < 64u) {
             uint wrow = r0 + tid;
             uint dst_a = tid * SA;
             if (wrow < p.rows) {
-                xdec32(p.kind, dw, p.grid, wrow, p.cols, k0 >> 5, wv);
-                [[unroll]] for (uint e = 0u; e < 32u; e++) a_sh[dst_a + e] = to_f16(wv[e]);
+                XDEC32_SH(a_sh, kind, dw, p.grid, wrow, p.cols, k0 >> 5, dst_a);
             } else {
                 [[unroll]] for (uint e = 0u; e < 32u; e++) a_sh[dst_a + e] = float16_t(0.0);
             }
-        }
-        [[unroll]] for (uint off = 0u; off < 64u; off += 32u) {
-            uint lt = lr + off;
-            uint dst_b = lt * SB + part * 8u;
-            if (lt < pc) {
-                uint hb = (ps + lt) * p.cols + k0 + part * 8u;
-                [[unroll]] for (uint e = 0u; e < 8u; e++) b_sh[dst_b + e] = to_f16(p.hh.v[hb + e]);
-            } else {
-                [[unroll]] for (uint e = 0u; e < 8u; e++) b_sh[dst_b + e] = float16_t(0.0);
+        } else {
+            [[unroll]] for (uint off = 0u; off < 64u; off += 8u) {
+                uint lt = off + b_lr;
+                uint dst_b = lt * SB + b_tk * 4u;
+                if (lt < pc) {
+                    uint hb = (ps + lt) * p.cols + k0 + b_tk * 4u;
+                    [[unroll]] for (uint e = 0u; e < 4u; e++) b_sh[dst_b + e] = to_f16(p.hh.v[hb + e]);
+                } else {
+                    [[unroll]] for (uint e = 0u; e < 4u; e++) b_sh[dst_b + e] = float16_t(0.0);
+                }
             }
         }
         barrier();
