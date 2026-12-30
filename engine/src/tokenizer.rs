@@ -216,7 +216,7 @@ impl Tokenizer {
             if m.len() > 4000 {
                 m.clear();
             }
-            if self.style == ChatStyle::DeepSeek {
+            if matches!(self.style, ChatStyle::DeepSeek | ChatStyle::Qwen4) {
                 m.insert(said_key("", content, calls), ids.to_vec());
             }
             m.insert(said_key(reasoning, content, calls), ids.to_vec());
@@ -1236,4 +1236,49 @@ pub fn chat_prompt_full(tok: &Tokenizer, messages: &[ChatMessage], effort: Effor
         }
     }
     Ok(ids)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fake_qwen4_tokenizer() -> Tokenizer {
+        let mut specials = HashMap::new();
+        let names = ["<|im_start|>", "<|im_end|>", "<think>", "</think>", "<tool_call>", "</tool_call>", "a", "b"];
+        let pieces: Vec<Vec<u8>> = names.iter().map(|s| s.as_bytes().to_vec()).collect();
+        for (i, p) in names.iter().take(6).enumerate() {
+            specials.insert((*p).to_string(), i as u32);
+        }
+        Tokenizer {
+            style: ChatStyle::Qwen4,
+            thinks: true,
+            lfm_tools: false,
+            pre: PRE_QWEN,
+            bos: None,
+            pieces,
+            ranks: HashMap::new(),
+            specials_by_text: specials,
+            eos: 1,
+            cache: Mutex::new(HashMap::new()),
+            merges: None,
+            byte_ids: Vec::new(),
+            said: Default::default(),
+        }
+    }
+
+    #[test]
+    fn qwen4_remember_recalls_without_reasoning_for_text_and_tools() {
+        let tok = fake_qwen4_tokenizer();
+        let text_ids = vec![6, 7, 3, 6];
+        tok.remember("deep thought step 1", "Final answer", &[], &text_ids);
+        let msg_without_reasoning = ChatMessage::new("assistant", "Final answer");
+        assert_eq!(tok.recall(&msg_without_reasoning), Some(text_ids));
+
+        let call = ToolCall { name: "read".into(), args: vec![("path".into(), "app/package.json".into())] };
+        let tool_ids = vec![7, 3, 4, 6, 5];
+        tok.remember("let me inspect package.json", "", &[call.clone()], &tool_ids);
+        let mut tool_msg = ChatMessage::new("assistant", "");
+        tool_msg.tool_calls = vec![call];
+        assert_eq!(tok.recall(&tool_msg), Some(tool_ids));
+    }
 }

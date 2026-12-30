@@ -1843,7 +1843,8 @@ fn turn_once(engine: &Engine, id: &str, ids: &[u32], params: &GenParams, cancel:
     let end = ids.len() - 1;
     let split = if base_len > reused && base_len <= end && gpu_guard.as_ref().map(|st| !st.has_base(&ids[..base_len])).unwrap_or(false) { base_len } else { reused };
     let hold = tok.reply_at(ids).filter(|h| *h > split && ids.len() - h <= chunk).unwrap_or(end);
-    let near = reused > 0 && hold - reused <= 300;
+    let snap_at = gpu_guard.as_ref().and_then(|st| st.snap.as_ref().map(|(_, c)| c.len()));
+    let near = reused > 0 && hold - reused <= 300 && snap_at != Some(reused);
     let save = |g: &mut Option<GpuState>| {
         if let Some(Err(e)) = g.as_mut().map(|st| st.mark()) {
             ipc::log("error", format!("GPU snapshot failed: {e}"));
@@ -2065,15 +2066,15 @@ fn turn_once(engine: &Engine, id: &str, ids: &[u32], params: &GenParams, cancel:
     }
     engine.save_usage();
     out.flush();
-    if tok.style == tokenizer::ChatStyle::Qwen4 && !out.thinking && out.call.is_none() {
-        tok.remember(&out.reasoning, &out.raw, &out.calls, &out.said);
-    }
     if let Some(buf) = out.call.take() {
         if out.lfm {
             out.calls.extend(parse_lfm_calls(&buf));
         } else if let Some(c) = parse_call(&buf) {
             out.calls.push(c);
         }
+    }
+    if tok.style == tokenizer::ChatStyle::Qwen4 && !out.thinking {
+        tok.remember(&out.reasoning, &out.raw, &out.calls, &out.said);
     }
     let n = out.n;
     Ok(Ok(Turn { text: out.raw, reasoning: out.reasoning, calls: out.calls, n, cancelled, full: !cancelled && n >= max_tokens && max_tokens < params.max_tokens, prompt: ids.len(), reused, ttft_ms, secs: first.elapsed().as_secs_f64() }))
