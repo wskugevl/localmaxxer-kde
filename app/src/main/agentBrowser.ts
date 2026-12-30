@@ -173,6 +173,14 @@ function isBlockedIpv4(ip: string): boolean {
   return false;
 }
 
+export function normalizeBrowserUrl(raw: string): string | null {
+  const url = raw.trim();
+  if (!url) return null;
+  if (/^https?:\/\//i.test(url)) return url;
+  if (/^[a-z][a-z0-9+.-]*:(?!\d+(?:[/?#]|$))/i.test(url)) return null;
+  return `https://${url}`;
+}
+
 export function blockedHost(url: string): boolean {
   try {
     const parsed = new URL(url);
@@ -524,9 +532,8 @@ export class AgentBrowser {
         return { ok: true, text: r.results.map((x, i) => `${i + 1}. ${x.title}\n   ${x.url}${x.snippet ? `\n   ${x.snippet}` : ''}`).join('\n'), title: `Searched the web for “${q}”` };
       }
       if (action === 'open' || action === 'newtab') {
-        let url = String(args.url ?? args.text ?? '').trim();
-        if (url && !/^https?:\/\//i.test(url)) url = `https://${url}`;
-        if (blockedHost(url)) return { ok: false, text: 'That address is not allowed (it is invalid, or on this PC or its local network).', title: 'Blocked address' };
+        const url = normalizeBrowserUrl(String(args.url ?? args.text ?? ''));
+        if (!url || blockedHost(url)) return { ok: false, text: 'That address is not allowed (it is invalid, or on this PC or its local network).', title: 'Blocked address' };
         if (action === 'newtab' || this.active < 0) {
           this.newTab();
           this.switchTo(this.tabs.length - 1);

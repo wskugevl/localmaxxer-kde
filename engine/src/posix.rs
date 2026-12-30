@@ -441,8 +441,14 @@ pub fn read_spans(f: &std::fs::File, list: &[(u64, usize, usize)], buf: &mut [u8
             let bad = &bad;
             s.spawn(move || {
                 for (off, buf) in part.iter_mut() {
-                    if let Err(e) = read_at(f, *off, buf) {
-                        *bad.lock().unwrap_or_else(|p| p.into_inner()) = Some(e.to_string());
+                    match read_at(f, *off, buf) {
+                        Ok(0) if !buf.is_empty() => {
+                            *bad.lock().unwrap_or_else(|p| p.into_inner()) = Some("unexpected end of file while reading model data".to_string());
+                        }
+                        Ok(_) => {}
+                        Err(e) => {
+                            *bad.lock().unwrap_or_else(|p| p.into_inner()) = Some(e.to_string());
+                        }
                     }
                 }
             });

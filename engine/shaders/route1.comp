@@ -74,7 +74,8 @@ void main() {
     bool res = t < p.ne && p.slot_of.v[lb + t] != 0xFFFFFFFFu;
     sc[t] = t < p.ne ? x + (res ? p.lam * (mx - mn) : 0.0) : -3.0e38;
     barrier();
-    for (uint k = 0u; k < p.nu; k++) {
+    uint nu = min(p.nu, 16u);
+    for (uint k = 0u; k < nu; k++) {
         float v = k < prot ? (pr[t] >= 0.0 ? x : -3.0e38) : sc[t];
         float bm = subgroupMax(v);
         uint cand = (v == bm) ? t : 0xFFFFFFFFu;
@@ -102,7 +103,8 @@ void main() {
     }
     if (t == 0u) {
         float s = 0.0;
-        for (uint k = 0u; k < p.nu; k++) s += selw[k];
+        for (uint k = 0u; k < nu; k++) s += selw[k];
+        float inv_s = s > 0.0 ? (1.0 / s) : (1.0 / max(float(nu), 1.0));
         uint nh = 0u;
         uint nm = 0u;
         uint now = 0u;
@@ -110,16 +112,16 @@ void main() {
         uint late = 0u;
         if (p.share > 0.0) {
             float sum = 0.0;
-            for (uint q = p.nu; q > 0u; q--) {
-                float w = selw[q - 1u] / s;
+            for (uint q = nu; q > 0u; q--) {
+                float w = selw[q - 1u] * inv_s;
                 if (p.slot_of.v[lb + sel[q - 1u]] != 0xFFFFFFFFu || w >= p.share || sum + w > p.cap) continue;
                 sum += w;
                 late |= 1u << (q - 1u);
             }
         }
-        for (uint k = 0u; k < p.nu; k++) {
+        for (uint k = 0u; k < nu; k++) {
             uint ex = sel[k];
-            float w = ((p.mode & 4u) != 0u ? selw[k] : selw[k] / s) * p.scale * ((p.mode & 16u) != 0u ? p.bias.v[p.layer * p.ne + ex] : 1.0);
+            float w = ((p.mode & 4u) != 0u ? selw[k] : selw[k] * inv_s) * p.scale * ((p.mode & 16u) != 0u ? p.bias.v[p.layer * p.ne + ex] : 1.0);
             p.mail.v[mb + 18u + k] = ex;
             uint slot = p.slot_of.v[lb + ex];
             if (slot != 0xFFFFFFFFu) {

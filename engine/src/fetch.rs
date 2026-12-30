@@ -274,8 +274,18 @@ fn open_url(url: &str, range: Option<(u64, u64)>) -> Result<Child, String> {
 }
 
 fn refused(c: &mut Child) -> bool {
-    let _ = c.kill();
-    c.wait().ok().and_then(|s| s.code()).map(|c| c == 22 || c == 8).unwrap_or(false)
+    let deadline = Instant::now() + Duration::from_millis(200);
+    let status = loop {
+        match c.try_wait() {
+            Ok(Some(s)) => break Some(s),
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
+            _ => {
+                let _ = c.kill();
+                break c.wait().ok();
+            }
+        }
+    };
+    status.and_then(|s| s.code()).map(|code| code == 22 || code == 8).unwrap_or(false)
 }
 
 struct Shared<'a> {

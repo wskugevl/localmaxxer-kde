@@ -1,6 +1,6 @@
 use crate::gguf;
 use crate::os::{open_raw, open_wide, read_at, read_many, read_spans};
-use std::alloc::{alloc, dealloc, Layout};
+use std::alloc::{alloc_zeroed, dealloc, Layout};
 use std::collections::HashMap;
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -47,7 +47,7 @@ unsafe impl Sync for Aligned {}
 impl Aligned {
     pub fn new(cap: usize) -> Aligned {
         let cap = cap.div_ceil(PAGE).max(1) * PAGE;
-        let ptr = unsafe { alloc(Layout::from_size_align(cap, PAGE).unwrap()) };
+        let ptr = unsafe { alloc_zeroed(Layout::from_size_align(cap, PAGE).unwrap()) };
         assert!(!ptr.is_null(), "out of memory");
         Aligned { ptr, cap, gpu: 0, home: None }
     }

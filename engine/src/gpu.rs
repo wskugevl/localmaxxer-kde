@@ -710,17 +710,24 @@ impl Gpu {
     pub fn download_f32(&mut self, src: vk::Buffer, src_off: u64, n: usize) -> Result<Vec<f32>, String> {
         self.flush_stage()?;
         let (sbuf, sptr) = {
-            let s = self.staging.as_ref().unwrap();
+            let s = self.staging.as_ref().ok_or("staging buffer missing")?;
             (s.buf, s.ptr)
         };
-        let bytes = (n * 4) as u64;
-        self.begin();
-        unsafe {
-            self.dev.cmd_copy_buffer(self.cmd, src, sbuf, &[vk::BufferCopy { src_offset: src_off, dst_offset: 0, size: bytes }]);
-        }
-        self.submit_wait()?;
         let mut out = vec![0f32; n];
-        unsafe { std::ptr::copy_nonoverlapping(sptr as *const f32, out.as_mut_ptr(), n) };
+        let chunk_elems = (STAGING as usize / 4).max(1);
+        let mut done = 0usize;
+        while done < n {
+            let take = (n - done).min(chunk_elems);
+            let bytes = (take * 4) as u64;
+            let off = src_off + (done * 4) as u64;
+            self.begin();
+            unsafe {
+                self.dev.cmd_copy_buffer(self.cmd, src, sbuf, &[vk::BufferCopy { src_offset: off, dst_offset: 0, size: bytes }]);
+            }
+            self.submit_wait()?;
+            unsafe { std::ptr::copy_nonoverlapping(sptr as *const f32, out.as_mut_ptr().add(done), take) };
+            done += take;
+        }
         Ok(out)
     }
 
@@ -1200,7 +1207,7 @@ impl Drop for Gpu {
             if let Some(p) = self.prof.take() {
                 self.dev.destroy_query_pool(p.pool, None);
             }
-            for b in self.owned.drain(..).chain(self.staging.take()) {
+            for b in self.owned.drain(..).chain(self.staging.take()).chain(self.held.take()) {
                 self.dev.destroy_buffer(b.buf, None);
                 self.dev.free_memory(b.mem, None);
             }

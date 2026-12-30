@@ -685,18 +685,15 @@ impl GenParams {
     }
 }
 
-fn run(gpu: &mut Option<GpuState>, cpu: &model::Model, s: &mut model::Session, ts: &[u32], want: bool, swaps: usize) -> Option<Vec<f32>> {
+fn run(gpu: &mut Option<GpuState>, cpu: &model::Model, s: &mut model::Session, ts: &[u32], want: bool, swaps: usize) -> Result<Option<Vec<f32>>, String> {
     match gpu.as_mut() {
-        Some(st) => st.feed(ts, want, swaps).unwrap_or_else(|e| {
-            ipc::log("error", format!("GPU forward failed: {e}"));
-            None
-        }),
+        Some(st) => st.feed(ts, want, swaps),
         None => {
             let mut r = None;
             for (i, &t) in ts.iter().enumerate() {
                 r = cpu.forward(s, t, want && i + 1 == ts.len());
             }
-            r
+            Ok(r)
         }
     }
 }
@@ -1865,7 +1862,17 @@ fn turn_once(engine: &Engine, id: &str, ids: &[u32], params: &GenParams, cancel:
                 cancelled = true;
                 break;
             }
-            run(&mut gpu_guard, cpu, &mut s, ch, false, PREFILL_SWAPS_PER_TOKEN * ch.len());
+            match run(&mut gpu_guard, cpu, &mut s, ch, false, PREFILL_SWAPS_PER_TOKEN * ch.len()) {
+                Ok(_) => {}
+                Err(e) if e == STOPPED => {
+                    cancelled = true;
+                    break;
+                }
+                Err(e) => {
+                    ipc::log("error", format!("GPU forward failed: {e}"));
+                    return Err(e);
+                }
+            }
         }
         if a == reused && split > reused && !cancelled {
             if let Some(st) = gpu_guard.as_mut() {
@@ -1879,7 +1886,17 @@ fn turn_once(engine: &Engine, id: &str, ids: &[u32], params: &GenParams, cancel:
         if !near {
             save(&mut gpu_guard);
         }
-        logits = run(&mut gpu_guard, cpu, &mut s, &ids[hold..], true, 3);
+        logits = match run(&mut gpu_guard, cpu, &mut s, &ids[hold..], true, 3) {
+            Ok(v) => v,
+            Err(e) if e == STOPPED => {
+                cancelled = true;
+                None
+            }
+            Err(e) => {
+                ipc::log("error", format!("GPU forward failed: {e}"));
+                return Err(e);
+            }
+        };
     }
     let ttft_ms = start.elapsed().as_secs_f64() * 1000.0;
     let stops: Vec<u32> = ["<|im_end|>", "<|endoftext|>", "<|return|>", "<|call|>", "<|user|>", "<|observation|>", "<turn|>"].iter().filter_map(|t| tok.special(t)).chain(Some(tok.eos)).collect();
@@ -1937,7 +1954,16 @@ fn turn_once(engine: &Engine, id: &str, ids: &[u32], params: &GenParams, cancel:
             for &t in &lead {
                 out.push(t);
             }
-            run(&mut gpu_guard, cpu, &mut s, &lead, false, 3);
+            match run(&mut gpu_guard, cpu, &mut s, &lead, false, 3) {
+                Ok(_) => {}
+                Err(e) if e == STOPPED => {
+                    cancelled = true;
+                }
+                Err(e) => {
+                    ipc::log("error", format!("GPU forward failed: {e}"));
+                    return Err(e);
+                }
+            }
         }
         next = end;
     }
@@ -2034,7 +2060,17 @@ fn turn_once(engine: &Engine, id: &str, ids: &[u32], params: &GenParams, cancel:
             continue;
         }
         let ts = Instant::now();
-        let mut lg = run(&mut gpu_guard, cpu, &mut s, &[t], true, 3);
+        let mut lg = match run(&mut gpu_guard, cpu, &mut s, &[t], true, 3) {
+            Ok(v) => v,
+            Err(e) if e == STOPPED => {
+                cancelled = true;
+                break;
+            }
+            Err(e) => {
+                ipc::log("error", format!("GPU forward failed: {e}"));
+                return Err(e);
+            }
+        };
         if !heard.is_empty() {
             heard[t as usize] = true;
             lg = lg.map(|l| weary(&l, &heard));

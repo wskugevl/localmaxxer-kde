@@ -1627,3 +1627,15 @@ test('E2E: EngineProcess <-> real compiled lmx-engine serve (IPC, unload, tools,
     fs.rmSync(tmpWs, { recursive: true, force: true });
   }
 });
+
+test('P2+: agentBrowser normalizeBrowserUrl rejects non-http(s) schemes while keeping host:port', () => {
+  const { normalizeBrowserUrl } = requireWithElectronStub(path.join(root, 'app/dist/main/agentBrowser.js'));
+  assert.equal(normalizeBrowserUrl('file:///etc/hosts'), null);
+  assert.equal(normalizeBrowserUrl('javascript:alert(1)'), null);
+  assert.equal(normalizeBrowserUrl('data:text/html,<h1>x</h1>'), null);
+  assert.equal(normalizeBrowserUrl('chrome://settings'), null);
+  assert.equal(normalizeBrowserUrl('ftp://example.com/a'), null);
+  assert.equal(normalizeBrowserUrl('example.com:8443/path'), 'https://example.com:8443/path');
+  assert.equal(normalizeBrowserUrl('https://example.com/ok'), 'https://example.com/ok');
+  assert.equal(normalizeBrowserUrl('http://example.com/ok'), 'http://example.com/ok');
+});
