@@ -32,7 +32,7 @@ jobs:
       - name: Check Python helpers and shell scripts
         run: |
           python3 -m py_compile scripts/wakeword-helper.py scripts/kde-screencast-helper.py
-          bash -n scripts/dev-kde.sh scripts/doctor-kde.sh scripts/package-linux.sh scripts/sync-local.sh install.sh
+          bash -n scripts/dev-kde.sh scripts/doctor-kde.sh scripts/package-linux.sh scripts/sync-local.sh install.sh uninstall.sh
 
   rust-engine:
     runs-on: ubuntu-24.04
